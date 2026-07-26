@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-import json
-import math
-import pickle
 from bisect import bisect_left
-from functools import lru_cache
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from Common.CEnum import KL_TYPE
@@ -33,85 +28,55 @@ from Debug.strategy_demo9 import (
     second_bi_feature,
 )
 from .bsp_signal_identity import build_signal_key
+from .stability_model_registry import DEFAULT_STABILITY_MODEL_REGISTRY
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
 MODEL_GROUPS = {
     "first": {
         "name": "一类",
         "target_types": "1/1p",
         "dependency_types": set(),
-        "paths": {
-            "buy": [
-                ROOT_DIR / "Debug" / "model_output" / "strategy_demo8_stability_buy",
-            ],
-            "sell": [
-                ROOT_DIR / "Debug" / "model_output" / "strategy_demo8_stability_sell",
-            ],
-        },
     },
     "second": {
         "name": "二类",
         "target_types": "2/2s",
         "dependency_types": {"1", "1p"},
-        "paths": {
-            "buy": [
-                ROOT_DIR / "Debug" / "model_output" / "strategy_demo9_stability_buy",
-            ],
-            "sell": [
-                ROOT_DIR / "Debug" / "model_output" / "strategy_demo9_stability_sell",
-            ],
-        },
     },
 }
 
 
-def _model_dir(label_group: str, signal_side: str) -> Path:
-    for model_dir in MODEL_GROUPS[label_group]["paths"][signal_side]:
-        if (model_dir / "model.pkl").exists() and (model_dir / "feature.meta.json").exists():
-            return model_dir
-    group_name = MODEL_GROUPS[label_group]["name"]
-    raise FileNotFoundError(f"未找到 {signal_side} 方向的{group_name}买卖点 stability 模型")
+def _describe_group_models(code: str, label_group: str) -> Dict[str, Dict[str, Any]]:
+    return {
+        side: DEFAULT_STABILITY_MODEL_REGISTRY.describe_model(
+            code, label_group, side
+        ).as_payload()
+        for side in ("buy", "sell")
+    }
 
 
-@lru_cache(maxsize=8)
-def _load_model_bundle(label_group: str, signal_side: str):
-    model_dir = _model_dir(label_group, signal_side)
-    with (model_dir / "model.pkl").open("rb") as fid:
-        model = pickle.load(fid)
-    with (model_dir / "feature.meta.json").open("r", encoding="utf-8") as fid:
-        feature_meta = json.load(fid)
-    deprecated_features = sorted(name for name in feature_meta if name.startswith("stability_"))
-    if deprecated_features:
-        raise ValueError(
-            f"模型仍包含已废弃的 stability_* 特征，请重新训练后再使用：{model_dir.relative_to(ROOT_DIR)}"
-        )
-    return model, feature_meta, model_dir
-
-
-def _feature_row(feature: Dict[str, float], feature_meta: Dict[str, int]) -> List[float]:
-    row = [math.nan] * len(feature_meta)
-    for name, value in feature.items():
-        idx = feature_meta.get(name)
-        if idx is None:
-            continue
-        try:
-            row[idx] = float(value)
-        except (TypeError, ValueError):
-            row[idx] = math.nan
-    return row
-
-
-def _predict_probability(label_group: str, signal_side: str, feature: Dict[str, float]) -> tuple[float, str]:
-    probabilities, model_dir = _predict_probabilities(label_group, signal_side, [feature])
+def _predict_probability(
+    code: str,
+    label_group: str,
+    signal_side: str,
+    feature: Dict[str, float],
+) -> tuple[float, str]:
+    probabilities, model_dir, _descriptor = _predict_probabilities(
+        code, label_group, signal_side, [feature]
+    )
     return probabilities[0], model_dir
 
 
-def _predict_probabilities(label_group: str, signal_side: str, features: List[Dict[str, float]]) -> tuple[List[float], str]:
-    model, feature_meta, model_dir = _load_model_bundle(label_group, signal_side)
-    rows = [_feature_row(feature, feature_meta) for feature in features]
-    probabilities = [float(item[1]) for item in model.predict_proba(rows)]
-    return probabilities, str(model_dir.relative_to(ROOT_DIR))
+def _predict_probabilities(
+    code: str,
+    label_group: str,
+    signal_side: str,
+    features: List[Dict[str, float]],
+) -> tuple[List[float], str, Dict[str, Any]]:
+    prediction = DEFAULT_STABILITY_MODEL_REGISTRY.predict(
+        code, label_group, signal_side, features
+    )
+    descriptor = prediction.model.as_payload()
+    return prediction.probabilities, prediction.model.model_dir, descriptor
 
 
 def _price_span(bars: List[Dict[str, Any]]) -> float:
@@ -197,7 +162,7 @@ def _scan_first_group(code: str, begin: str, end: Optional[str], price_span: flo
     parent_dates, parent_context_by_date = build_parent_level_context(code, begin, end)
     chan = build_first_chan(code, begin, end)
     markers: List[Dict[str, Any]] = []
-    loaded_model_dirs: Dict[str, str] = {}
+    loaded_models = _describe_group_models(code, "first")
     seen = set()
 
     for _ in chan.step_load():
@@ -206,7 +171,7 @@ def _scan_first_group(code: str, begin: str, end: Optional[str], price_span: flo
     child_level_chan = chan[CHILD_LV_IDX]
     final_klus = list(level_chan.klu_iter())
     if not final_klus:
-        return markers, loaded_model_dirs
+        return markers, loaded_models
     pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
     sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
 
@@ -245,8 +210,10 @@ def _scan_first_group(code: str, begin: str, end: Optional[str], price_span: flo
             )
             entries.append((entry_klu, bi, feature))
         if entries:
-            probabilities, model_dir = _predict_probabilities("first", signal_side, [item[2] for item in entries])
-            loaded_model_dirs[signal_side] = model_dir
+            probabilities, model_dir, descriptor = _predict_probabilities(
+                code, "first", signal_side, [item[2] for item in entries]
+            )
+            loaded_models[signal_side] = descriptor
             for (entry_klu, bi, _feature), probability in zip(entries, probabilities):
                 markers.append(_marker_payload(
                     code=code,
@@ -258,14 +225,14 @@ def _scan_first_group(code: str, begin: str, end: Optional[str], price_span: flo
                     price_span=price_span,
                     model_dir=model_dir,
                 ))
-    return markers, loaded_model_dirs
+    return markers, loaded_models
 
 
 def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: float, visible_from, visible_to):
     parent_dates, parent_context_by_date = build_parent_level_context(code, begin, end)
     chan = build_second_chan(code, begin, end)
     markers: List[Dict[str, Any]] = []
-    loaded_model_dirs: Dict[str, str] = {}
+    loaded_models = _describe_group_models(code, "second")
     seen = set()
 
     for _ in chan.step_load():
@@ -274,7 +241,7 @@ def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: fl
     child_level_chan = chan[CHILD_LV_IDX]
     final_klus = list(level_chan.klu_iter())
     if not final_klus:
-        return markers, loaded_model_dirs
+        return markers, loaded_models
     pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
     sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
 
@@ -314,8 +281,10 @@ def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: fl
             )
             entries.append((entry_klu, bi, feature))
         if entries:
-            probabilities, model_dir = _predict_probabilities("second", signal_side, [item[2] for item in entries])
-            loaded_model_dirs[signal_side] = model_dir
+            probabilities, model_dir, descriptor = _predict_probabilities(
+                code, "second", signal_side, [item[2] for item in entries]
+            )
+            loaded_models[signal_side] = descriptor
             for (entry_klu, bi, _feature), probability in zip(entries, probabilities):
                 markers.append(_marker_payload(
                     code=code,
@@ -327,7 +296,7 @@ def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: fl
                     price_span=price_span,
                     model_dir=model_dir,
                 ))
-    return markers, loaded_model_dirs
+    return markers, loaded_models
 
 
 def build_bsp_probability_payload(
@@ -348,6 +317,7 @@ def build_bsp_probability_payload(
         }
 
     model_code = normalize_cache_code(code)
+    instrument_profile = DEFAULT_STABILITY_MODEL_REGISTRY.instrument_profile(model_code)
     price_span = _price_span(bars)
     visible_from = visible_range.get("from") if visible_range else None
     visible_to = visible_range.get("to") if visible_range else None
@@ -360,13 +330,16 @@ def build_bsp_probability_payload(
     }
     for label_group, scanner in scanners.items():
         try:
-            group_markers, loaded_model_dirs = scanner(model_code, begin, end, price_span, visible_from, visible_to)
+            group_markers, loaded_models = scanner(model_code, begin, end, price_span, visible_from, visible_to)
             markers.extend(group_markers)
             models[label_group] = {
                 "status": "ok",
                 "name": MODEL_GROUPS[label_group]["name"],
                 "targetTypes": MODEL_GROUPS[label_group]["target_types"],
-                "modelDirs": loaded_model_dirs,
+                "modelDirs": {
+                    side: detail["modelDir"] for side, detail in loaded_models.items()
+                },
+                "modelDetails": loaded_models,
                 "scoredCount": len(group_markers),
             }
         except Exception as exc:
@@ -384,6 +357,8 @@ def build_bsp_probability_payload(
         "enabled": True,
         "status": status,
         "code": model_code,
+        "modelUniverse": instrument_profile.universe,
+        "instrumentProfile": instrument_profile.as_payload(),
         "modelLevel": "30M",
         "scoringMode": "final_structure",
         "labelMode": "stability",

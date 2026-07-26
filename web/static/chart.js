@@ -3,6 +3,7 @@ const libraryPath = '/charting_library/';
 const titleElement = document.getElementById('title');
 const legendElement = document.getElementById('legend');
 const controlsElement = document.getElementById('controls');
+const modelStatusElement = document.getElementById('model-status');
 const messageElement = document.getElementById('message');
 const loadingElement = document.getElementById('loading');
 const formElement = document.getElementById('query-form');
@@ -222,6 +223,55 @@ function renderLegend() {
   )).join('');
 }
 
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
+function renderModelStatus() {
+  const probabilityModel = payload && payload.probabilityModel;
+  if (!probabilityModel || !probabilityModel.enabled) {
+    modelStatusElement.innerHTML = '';
+    return;
+  }
+
+  const profile = probabilityModel.instrumentProfile || {};
+  const universeLabel = probabilityModel.modelUniverse === 'tracked_index' ? 'ETF追踪指数' : '股票';
+  const summary = `<span class="model-summary" title="模型概率表示未来固定窗口后缠论结构仍保留的概率，不是收益率或胜率">${escapeHtml(universeLabel)} · Stability</span>`;
+  const cards = [];
+  const groupLabels = { first: '一类', second: '二类' };
+  const sideLabels = { buy: '买', sell: '卖' };
+  const qualityLabels = { usable: '可用', experimental: '实验', weak: '弱', unknown: '未知' };
+
+  Object.entries(probabilityModel.models || {}).forEach(([group, groupDetail]) => {
+    Object.entries(groupDetail.modelDetails || {}).forEach(([side, detail]) => {
+      const auc = Number.isFinite(detail.testAuc) ? detail.testAuc.toFixed(3) : '--';
+      const ap = Number.isFinite(detail.averagePrecision) ? detail.averagePrecision.toFixed(3) : '--';
+      const positiveRate = Number.isFinite(detail.positiveRate) ? `${(detail.positiveRate * 100).toFixed(1)}%` : '--';
+      const quality = detail.qualityStatus || 'unknown';
+      const bars = detail.stabilityBars ? `${detail.stabilityBars}根30M` : '窗口未知';
+      const title = [
+        `模型: ${detail.modelDir || ''}`,
+        `训练标的: ${detail.codeCount || '--'}`,
+        `数据截止: ${detail.dataEnd || '--'}`,
+        '含义: 信号在稳定窗口后仍保留在 final 结构中的概率',
+      ].join('\n');
+      cards.push(
+        `<span class="model-card quality-${escapeHtml(quality)}" title="${escapeHtml(title)}">` +
+        `<span class="quality-dot"></span><strong>${escapeHtml(groupLabels[group] || group)}${escapeHtml(sideLabels[side] || side)}</strong>` +
+        `<span>AUC ${auc}</span><span>AP ${ap}</span><span>正例 ${positiveRate}</span><span>${escapeHtml(bars)}</span><span>${escapeHtml(qualityLabels[quality] || quality)}</span></span>`
+      );
+    });
+  });
+
+  modelStatusElement.innerHTML = summary + cards.join('');
+  if (profile.name) modelStatusElement.setAttribute('aria-label', `${profile.name} stability 模型状态`);
+}
+
 function renderControls() {
   controlsElement.innerHTML = controlSpecs.map(item => {
     const active = layerState[item.key];
@@ -332,6 +382,7 @@ async function loadFromParams(params) {
   showMessage('', false);
   controlsElement.innerHTML = '';
   legendElement.innerHTML = '';
+  modelStatusElement.innerHTML = '';
   payload = await fetchPayload(params);
   if (!payload.bars || payload.bars.length === 0) throw new Error('没有返回 K 线数据');
   titleElement.textContent = `${payload.title}${payload.cache && payload.cache.hit ? '（缓存）' : ''}`;
@@ -340,6 +391,7 @@ async function loadFromParams(params) {
     showMessage(`发现 ${warningCount} 个历史信号在当前 final 结构中消失，已在图表中以“消失告警”标记。`, false);
   }
   renderLegend();
+  renderModelStatus();
   setupLayers();
   renderChart();
 }

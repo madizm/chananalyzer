@@ -4,7 +4,6 @@ import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-import sqlite3
 from typing import Any
 
 from Chan import CChan
@@ -16,6 +15,7 @@ from .bsp_final_analysis import build_bsp_final_payload
 from .bsp_probability import build_bsp_probability_payload
 from .bsp_signal_observation import sync_chart_signal_observations
 from .chart_params import parse_autype, parse_data_src, parse_lv
+from .stability_model_registry import DEFAULT_STABILITY_MODEL_REGISTRY
 
 
 DEFAULT_CONFIG = {
@@ -112,34 +112,12 @@ class PayloadCache:
 payload_cache = PayloadCache()
 
 
-def _clean_stock_code(code: str) -> str:
-    return code.strip().upper().split(".")[0]
-
-
 def _load_stock_info(code: str) -> dict[str, str]:
-    db_path = Path(__file__).resolve().parent.parent / "chan.db"
-    if not db_path.exists():
-        return {}
-
-    clean_code = _clean_stock_code(code)
-    try:
-        with sqlite3.connect(db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name, industry, area FROM stock_info WHERE code = ? LIMIT 1",
-                (clean_code,),
-            )
-            row = cursor.fetchone()
-    except sqlite3.Error:
-        return {}
-
-    if not row:
-        return {}
-    name, industry, area = row
+    profile = DEFAULT_STABILITY_MODEL_REGISTRY.instrument_profile(code)
     return {
-        "name": name or "",
-        "industry": industry or "",
-        "area": area or "",
+        "name": profile.name,
+        "industry": profile.industry,
+        "area": profile.area,
     }
 
 

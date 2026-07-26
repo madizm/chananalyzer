@@ -164,12 +164,18 @@ def _build_stability_feature(
         return None, str(exc)
 
 
-def _apply_batch_probabilities(label_group: str, score_items_by_side: Dict[str, List[tuple[Dict[str, Any], Dict[str, float]]]]) -> None:
+def _apply_batch_probabilities(
+    code: str,
+    label_group: str,
+    score_items_by_side: Dict[str, List[tuple[Dict[str, Any], Dict[str, float]]]],
+) -> None:
     for signal_side, items in score_items_by_side.items():
         if not items:
             continue
         features = [feature for _marker, feature in items]
-        probabilities, model_dir = _predict_probabilities(label_group, signal_side, features)
+        probabilities, model_dir, _descriptor = _predict_probabilities(
+            code, label_group, signal_side, features
+        )
         for (marker, _feature), probability in zip(items, probabilities):
             marker["probability"] = probability
             marker["stabilityProbability"] = probability
@@ -247,7 +253,7 @@ def _scan_group(
                         score_items_by_side[signal_side].append((marker, feature))
         final_markers = snapshot_markers
 
-    _apply_batch_probabilities(label_group, score_items_by_side)
+    _apply_batch_probabilities(code, label_group, score_items_by_side)
     for marker in final_markers:
         first_seen_marker = seen_markers_by_key.get(marker["signalKey"])
         if not first_seen_marker:
