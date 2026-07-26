@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .chart_payload import build_chart_request, build_payload, payload_cache
+from .index_payload import build_index_dashboard
 from .sequence_payload import build_sequence_dashboard, list_sequence_runs
 from .signal_payload import build_signal_dashboard, list_signal_runs
 
@@ -29,6 +30,16 @@ def root():
 @app.get("/chart", include_in_schema=False)
 def chart_page():
     return FileResponse(STATIC_DIR / "chart.html")
+
+
+@app.get("/indices", include_in_schema=False)
+def indices_page():
+    return FileResponse(STATIC_DIR / "indices.html")
+
+
+@app.get("/api/indices")
+def indices_payload():
+    return build_index_dashboard()
 
 
 @app.get("/signals", include_in_schema=False)
