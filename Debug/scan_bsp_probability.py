@@ -13,6 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from Common.ModelUniverse import MODEL_DIRECTORIES
 from Debug.bsp_probability_scan_common import (
     DEFAULT_DB_PATH,
     BspProbabilityScanConfig,
@@ -63,6 +64,18 @@ CONFIG_BY_TARGET_GROUP: Dict[str, BspProbabilityScanConfig] = {
     SECOND_STABILITY_CONFIG.target_group: SECOND_STABILITY_CONFIG,
 }
 DEFAULT_OUTPUT_DIR = ROOT_DIR / "Debug" / "model_output" / "bsp_probability_stability_scan"
+def resolve_model_dirs(
+    config: BspProbabilityScanConfig,
+    universe: str,
+) -> Tuple[Path, Path]:
+    try:
+        directories = MODEL_DIRECTORIES[universe]
+        return (
+            ROOT_DIR / "Debug" / "model_output" / directories[(config.target_group, "buy")],
+            ROOT_DIR / "Debug" / "model_output" / directories[(config.target_group, "sell")],
+        )
+    except KeyError as exc:
+        raise ValueError(f"不支持的 universe/model group: {universe}/{config.target_group}") from exc
 
 
 def parse_target_groups(value: str) -> List[str]:
@@ -88,6 +101,12 @@ def parse_args():
     parser.add_argument("--code", default="sz.000001")
     parser.add_argument("--codes", default=None, help="逗号分隔股票列表，传入后覆盖 --code。")
     parser.add_argument("--all", action="store_true", help="从缓存数据库读取所有有30M数据的股票。")
+    parser.add_argument(
+        "--universe",
+        choices=["equity", "tracked_index"],
+        default="equity",
+        help="扫描集合；tracked_index 只扫描 ETF追踪的指数并使用指数 Stability 模型。",
+    )
     parser.add_argument("--begin-time", default="2026-01-01")
     parser.add_argument("--end-time", default=None)
     parser.add_argument("--signal-side", choices=["buy", "sell", "both"], default="both")
@@ -96,6 +115,11 @@ def parse_args():
     parser.add_argument("--thresholds", default="0.55,0.60,0.65")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
+    parser.add_argument(
+        "--data-db-path",
+        default=str(DEFAULT_DB_PATH),
+        help="行情和 stock_info 来源 SQLite；与扫描结果输出库分离。",
+    )
     parser.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="扫描结果写入的 SQLite 数据库路径。")
     parser.add_argument("--save-db", action=argparse.BooleanOptionalAction, default=True, help="是否保存扫描结果到数据库。")
     return parser.parse_args()
@@ -109,6 +133,7 @@ def make_summary_args(args, buy_model_dir: Path, sell_model_dir: Path):
         recent_bars=args.recent_bars,
         buy_model_dir=str(buy_model_dir),
         sell_model_dir=str(sell_model_dir),
+        universe=args.universe,
     )
 
 
@@ -122,8 +147,7 @@ def scan_config(
     worker_count: int,
     output_dir: Path,
 ) -> Tuple[Dict, List[Dict]]:
-    buy_model_dir = config.default_buy_model_dir
-    sell_model_dir = config.default_sell_model_dir
+    buy_model_dir, sell_model_dir = resolve_model_dirs(config, args.universe)
     started_at = datetime.now().isoformat(timespec="seconds")
     rows_by_code: Dict[str, List[Dict]] = {}
     failures: Dict[str, str] = {}
@@ -225,11 +249,13 @@ def main() -> None:
     codes = [normalize_cache_code(code) for code in collect_codes(args)]
     worker_count = resolve_workers(args.workers, len(codes))
     output_dir = Path(args.output_dir)
+    if args.universe == "tracked_index" and output_dir == DEFAULT_OUTPUT_DIR:
+        output_dir = output_dir / "tracked_index"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     recent_desc = f"最近{args.recent_bars}根30M K线" if args.recent_bars > 0 else "全历史"
     print(
-        f"统一扫描股票数量: {len(codes)}, target_groups={target_groups}, "
+        f"统一扫描标的数量: {len(codes)}, universe={args.universe}, target_groups={target_groups}, "
         f"signal_side={args.signal_side}, recent={recent_desc}, workers={worker_count}"
     )
 
@@ -260,6 +286,7 @@ def main() -> None:
 
     summary = {
         "target_groups": target_groups,
+        "universe": args.universe,
         "begin_time": args.begin_time,
         "end_time": args.end_time,
         "signal_sides": signal_sides,

@@ -19,6 +19,11 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from Common.ModelUniverse import (
+    EQUITY_UNIVERSE,
+    TRACKED_INDEX_INDUSTRY,
+    TRACKED_INDEX_UNIVERSE,
+)
 from Debug.strategy_demo7 import (
     CHILD_DB_KL_TYPE,
     CHILD_LV_IDX,
@@ -376,12 +381,37 @@ def scan_code(
 
 
 def collect_codes(args) -> List[str]:
+    universe = getattr(args, "universe", EQUITY_UNIVERSE)
+    data_db_path = Path(getattr(args, "data_db_path", DEFAULT_DB_PATH))
+    with sqlite3.connect(data_db_path) as conn:
+        tracked_index_codes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT code FROM stock_info WHERE industry = ?",
+                (TRACKED_INDEX_INDUSTRY,),
+            ).fetchall()
+        }
     if args.all:
-        codes = get_stock_list_from_cache(DB_KL_TYPE)
+        industry = TRACKED_INDEX_INDUSTRY if universe == TRACKED_INDEX_UNIVERSE else None
+        codes = get_stock_list_from_cache(
+            DB_KL_TYPE,
+            industry=industry,
+            db_path=data_db_path,
+        )
+        if universe == EQUITY_UNIVERSE and codes:
+            codes = [code for code in codes if code not in tracked_index_codes]
         if not codes:
-            raise ValueError("缓存数据库中没有找到30M股票数据")
+            raise ValueError(f"缓存数据库中没有找到 {universe} 的30M数据")
         return codes
-    return parse_code_list(args.codes or args.code)
+    codes = parse_code_list(args.codes or args.code)
+    invalid_codes = (
+        [code for code in codes if code not in tracked_index_codes]
+        if universe == TRACKED_INDEX_UNIVERSE
+        else [code for code in codes if code in tracked_index_codes]
+    )
+    if invalid_codes:
+        raise ValueError(f"代码不属于 {universe}: {', '.join(invalid_codes)}")
+    return codes
 
 
 def write_csv(path: Path, rows: List[Dict], thresholds: List[float], feature_names: Tuple[str, ...]) -> None:
@@ -421,6 +451,7 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
             finished_at TEXT NOT NULL,
             model_name TEXT NOT NULL,
             target_group TEXT NOT NULL,
+            universe TEXT NOT NULL DEFAULT 'equity',
             target_bsp_types TEXT NOT NULL,
             dependency_bsp_types TEXT NOT NULL,
             main_bs_type TEXT NOT NULL,
@@ -496,6 +527,15 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN signal_time TEXT")
     if "decision_time" not in existing_columns:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN decision_time TEXT")
+    existing_run_columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(bsp_probability_scan_runs)").fetchall()
+    }
+    if "universe" not in existing_run_columns:
+        conn.execute(
+            "ALTER TABLE bsp_probability_scan_runs "
+            "ADD COLUMN universe TEXT NOT NULL DEFAULT 'equity'"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_decision_time "
         "ON bsp_probability_scan_signals(decision_time)"
@@ -540,7 +580,7 @@ def save_scan_to_db(
         cursor.execute(
             """
             INSERT INTO bsp_probability_scan_runs (
-                started_at, finished_at, model_name, target_group,
+                started_at, finished_at, model_name, target_group, universe,
                 target_bsp_types, dependency_bsp_types, main_bs_type,
                 begin_time, end_time, model_kl_type, parent_kl_type, child_kl_type,
                 signal_sides, min_prob, recent_bars, thresholds,
@@ -548,13 +588,14 @@ def save_scan_to_db(
                 candidate_count, filtered_count, buy_candidate_count, sell_candidate_count,
                 workers, buy_model_dir, sell_model_dir, output_dir, failures, summary_json,
                 created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 started_at,
                 finished_at,
                 summary["model_name"],
                 summary["target_group"],
+                summary.get("universe", "equity"),
                 json.dumps(summary["target_bsp_types"], ensure_ascii=False),
                 json.dumps(summary["dependency_bsp_types"], ensure_ascii=False),
                 summary["main_bs_type"],
@@ -652,6 +693,7 @@ def build_summary(
         "target_bsp_types": list(config.target_bsp_types),
         "dependency_bsp_types": list(config.dependency_bsp_types),
         "main_bs_type": config.main_bs_type,
+        "universe": getattr(args, "universe", "equity"),
         "begin_time": args.begin_time,
         "end_time": args.end_time,
         "model_kl_type": DB_KL_TYPE,
