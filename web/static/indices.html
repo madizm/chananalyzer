@@ -31,7 +31,7 @@
     .quality.experimental { color: #fde68a; background: rgba(217,119,6,.18); }
     .metrics { display: flex; gap: 10px; color: #64748b; font-size: 11px; }
     .metrics strong { color: #cbd5e1; }
-    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 20px 0; }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 20px 0; }
     .stat { border-radius: 16px; padding: 18px 20px; }
     .stat-label { color: #64748b; font-size: 12px; }
     .stat-value { margin-top: 8px; color: #f8fafc; font-size: 26px; font-weight: 750; }
@@ -52,6 +52,13 @@
     .dot { width: 7px; height: 7px; border-radius: 999px; background: #334155; }
     .dot.on { background: #22c55e; box-shadow: 0 0 12px rgba(34,197,94,.55); }
     .action { display: inline-block; padding: 7px 10px; border: 1px solid #155e75; border-radius: 8px; color: #67e8f9; text-decoration: none; font-size: 12px; }
+    .scan-signal { display: inline-flex; align-items: center; gap: 6px; min-width: 116px; padding: 6px 8px; border: 1px solid #334155; border-radius: 9px; background: #0b1627; font-size: 11px; }
+    .scan-signal.hit.buy { border-color: rgba(239,68,68,.55); color: #fca5a5; }
+    .scan-signal.hit.sell { border-color: rgba(34,197,94,.5); color: #86efac; }
+    .scan-signal.candidate { border-color: rgba(245,158,11,.42); color: #fcd34d; opacity: .78; }
+    .scan-probability { font-size: 13px; font-weight: 750; }
+    .scan-time { display: block; margin-top: 4px; color: #64748b; font-size: 10px; white-space: nowrap; }
+    #scan-meta { display: block; margin-top: 4px; font-size: 10px; font-weight: 400; }
     #empty { display: none; padding: 44px; color: #64748b; text-align: center; }
     @media (max-width: 900px) { .hero { grid-template-columns: 1fr; } .stats { grid-template-columns: 1fr; } .catalog-head { align-items: stretch; flex-direction: column; } .filters { flex-wrap: wrap; } .table-wrap { max-height: none; } }
   </style>
@@ -74,15 +81,16 @@
       <div class="stat"><div class="stat-label">指数数量</div><div class="stat-value" id="total">--</div></div>
       <div class="stat"><div class="stat-label">30M 数据覆盖</div><div class="stat-value" id="minute-coverage">--</div></div>
       <div class="stat"><div class="stat-label">最新数据时间</div><div class="stat-value" id="latest">--</div></div>
+      <div class="stat"><div class="stat-label">达阈值指数</div><div class="stat-value" id="scan-count">--</div></div>
     </section>
     <section class="catalog">
       <div class="catalog-head">
-        <h2>指数目录 <span class="muted" id="visible-count"></span></h2>
-        <div class="filters"><input id="search" type="search" placeholder="搜索指数名称或代码" /><select id="coverage"><option value="all">全部数据状态</option><option value="minute">仅有30M数据</option><option value="missing">缺少30M数据</option></select></div>
+        <h2>指数目录 <span class="muted" id="visible-count"></span><span class="muted" id="scan-meta"></span></h2>
+        <div class="filters"><input id="search" type="search" placeholder="搜索指数名称或代码" /><select id="signal-filter"><option value="all">全部扫描结果</option><option value="valid">仅达阈值</option><option value="candidate">有候选信号</option><option value="buy">买点候选</option><option value="sell">卖点候选</option></select><select id="min-probability"><option value="0">不限概率</option><option value="0.6">概率≥60%</option><option value="0.7">概率≥70%</option><option value="0.8">概率≥80%</option></select><select id="coverage"><option value="all">全部数据状态</option><option value="minute">仅有30M数据</option><option value="missing">缺少30M数据</option></select></div>
       </div>
-      <div class="table-wrap"><table><thead><tr><th>指数</th><th>代码</th><th>日线</th><th>30M</th><th>最新时间</th><th>最新收盘</th><th></th></tr></thead><tbody id="rows"></tbody></table><div id="empty">没有匹配的指数</div></div>
+      <div class="table-wrap"><table><thead><tr><th>指数</th><th>代码</th><th>一类扫描</th><th>二类扫描</th><th>日线</th><th>30M</th><th>最新时间</th><th>最新收盘</th><th></th></tr></thead><tbody id="rows"></tbody></table><div id="empty">没有匹配的指数</div></div>
     </section>
   </main>
-  <script src="/static/indices.js?v=20260726-1"></script>
+  <script src="/static/indices.js?v=20260726-2"></script>
 </body>
 </html>

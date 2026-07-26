@@ -1,14 +1,18 @@
-const state = { items: [], query: '', coverage: 'all' };
+const state = { items: [], query: '', coverage: 'all', signalFilter: 'all', minProbability: 0 };
 const elements = {
   total: document.getElementById('total'),
   minuteCoverage: document.getElementById('minute-coverage'),
   latest: document.getElementById('latest'),
+  scanCount: document.getElementById('scan-count'),
+  scanMeta: document.getElementById('scan-meta'),
   models: document.getElementById('models'),
   rows: document.getElementById('rows'),
   empty: document.getElementById('empty'),
   visibleCount: document.getElementById('visible-count'),
   search: document.getElementById('search'),
   coverage: document.getElementById('coverage'),
+  signalFilter: document.getElementById('signal-filter'),
+  minProbability: document.getElementById('min-probability'),
 };
 
 function escapeHtml(value) {
@@ -31,15 +35,31 @@ function visibleItems() {
   return state.items.filter(item => {
     const matchesText = !query || item.code.toLowerCase().includes(query) || item.name.toLowerCase().includes(query);
     const matchesCoverage = state.coverage === 'all' || (state.coverage === 'minute' && item.minuteBars > 0) || (state.coverage === 'missing' && item.minuteBars === 0);
-    return matchesText && matchesCoverage;
+    const signals = Object.values(item.scanSignals || {});
+    const matchingSignals = signals.filter(signal => {
+      if (state.signalFilter === 'valid') return signal.hitMinProbability;
+      if (['buy', 'sell'].includes(state.signalFilter)) return signal.signalSide === state.signalFilter;
+      return true;
+    });
+    const matchesSignal = state.signalFilter === 'all' || matchingSignals.length > 0;
+    const matchesProbability = state.minProbability === 0 || matchingSignals.some(signal => signal.probability >= state.minProbability);
+    return matchesText && matchesCoverage && matchesSignal && matchesProbability;
   });
+}
+
+function renderScanSignal(signal, groupLabel) {
+  if (!signal) return '<span class="muted">--</span>';
+  const sideLabel = signal.signalSide === 'buy' ? '买' : '卖';
+  const statusClass = signal.hitMinProbability ? 'hit' : 'candidate';
+  const title = signal.hitMinProbability ? '达到本批次最低概率阈值' : '候选信号，未达到本批次最低概率阈值';
+  return `<span title="${title}"><span class="scan-signal ${statusClass} ${escapeHtml(signal.signalSide)}"><strong>${groupLabel}${sideLabel}</strong><span class="scan-probability">${(signal.probability * 100).toFixed(1)}%</span></span><span class="scan-time">${escapeHtml(signal.signalTime || '--')}</span></span>`;
 }
 
 function renderRows() {
   const items = visibleItems();
   elements.visibleCount.textContent = `(${items.length})`;
   elements.empty.style.display = items.length ? 'none' : 'block';
-  elements.rows.innerHTML = items.map(item => `<tr><td><strong>${escapeHtml(item.name)}</strong></td><td class="code">${escapeHtml(item.code)}</td><td><span class="coverage"><span class="dot ${item.dayBars ? 'on' : ''}"></span>${item.dayBars.toLocaleString()}</span></td><td><span class="coverage"><span class="dot ${item.minuteBars ? 'on' : ''}"></span>${item.minuteBars.toLocaleString()}</span></td><td class="muted">${escapeHtml(item.latestTime || '--')}</td><td>${item.latestClose == null ? '--' : item.latestClose.toLocaleString(undefined, { maximumFractionDigits: 3 })}</td><td><a class="action" href="${escapeHtml(item.chartUrl)}">查看结构 →</a></td></tr>`).join('');
+  elements.rows.innerHTML = items.map(item => `<tr><td><strong>${escapeHtml(item.name)}</strong></td><td class="code">${escapeHtml(item.code)}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.first, '一')}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.second, '二')}</td><td><span class="coverage"><span class="dot ${item.dayBars ? 'on' : ''}"></span>${item.dayBars.toLocaleString()}</span></td><td><span class="coverage"><span class="dot ${item.minuteBars ? 'on' : ''}"></span>${item.minuteBars.toLocaleString()}</span></td><td class="muted">${escapeHtml(item.latestTime || '--')}</td><td>${item.latestClose == null ? '--' : item.latestClose.toLocaleString(undefined, { maximumFractionDigits: 3 })}</td><td><a class="action" href="${escapeHtml(item.chartUrl)}">查看结构 →</a></td></tr>`).join('');
 }
 
 async function loadDashboard() {
@@ -50,10 +70,16 @@ async function loadDashboard() {
   elements.total.textContent = payload.count.toLocaleString();
   elements.minuteCoverage.textContent = `${payload.summary.minuteCovered} / ${payload.count}`;
   elements.latest.textContent = payload.summary.latestData || '--';
+  const validSignalCount = state.items.filter(item => Object.values(item.scanSignals || {}).some(signal => signal.hitMinProbability)).length;
+  elements.scanCount.textContent = validSignalCount.toLocaleString();
+  const runLabels = Object.entries(payload.scanRuns || {}).map(([group, run]) => `${group === 'first' ? '一类' : '二类'}#${run.runId} ${run.filteredCount}/${run.candidateCount}`);
+  elements.scanMeta.textContent = runLabels.length ? `扫描 ${runLabels.join(' · ')}` : '尚无指数扫描批次';
   renderModels(payload.stabilityModels || []);
   renderRows();
 }
 
 elements.search.addEventListener('input', event => { state.query = event.target.value.trim(); renderRows(); });
 elements.coverage.addEventListener('change', event => { state.coverage = event.target.value; renderRows(); });
+elements.signalFilter.addEventListener('change', event => { state.signalFilter = event.target.value; renderRows(); });
+elements.minProbability.addEventListener('change', event => { state.minProbability = Number(event.target.value); renderRows(); });
 loadDashboard().catch(error => { elements.empty.style.display = 'block'; elements.empty.textContent = error.message; });

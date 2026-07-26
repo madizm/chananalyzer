@@ -53,6 +53,7 @@ def build_index_dashboard(
                 """,
                 (TRACKED_INDEX_INDUSTRY,),
             ).fetchall()
+            scan_runs, scan_signals = _latest_scan_results(conn)
     except sqlite3.Error:
         return _empty_payload()
 
@@ -71,6 +72,7 @@ def build_index_dashboard(
             "chartUrl": (
                 f"/chart?code={row['code']}&lv=30m&data_src=CACHE_DB"
             ),
+            "scanSignals": scan_signals.get(str(row["code"]), {}),
         }
         for row in rows
     ]
@@ -83,6 +85,7 @@ def build_index_dashboard(
             "latestData": latest_data,
         },
         "stabilityModels": _stability_models(model_registry, items),
+        "scanRuns": scan_runs,
         "items": items,
     }
 
@@ -92,12 +95,82 @@ def _empty_payload() -> dict[str, Any]:
         "count": 0,
         "summary": {"dayCovered": 0, "minuteCovered": 0, "latestData": ""},
         "stabilityModels": [],
+        "scanRuns": {},
         "items": [],
     }
 
 
 def _display_time(value: Any) -> str:
     return str(value or "").removesuffix(".000000")
+
+
+def _latest_scan_results(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
+    try:
+        run_rows = conn.execute(
+            """
+            WITH ranked_runs AS (
+                SELECT id, target_group, finished_at, min_prob,
+                       candidate_count, filtered_count,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY target_group
+                           ORDER BY finished_at DESC, id DESC
+                       ) AS run_rank
+                FROM bsp_probability_scan_runs
+                WHERE universe = 'tracked_index'
+            )
+            SELECT id, target_group, finished_at, min_prob,
+                   candidate_count, filtered_count
+            FROM ranked_runs
+            WHERE run_rank = 1
+            ORDER BY target_group
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        return {}, {}
+
+    scan_runs = {
+        str(row["target_group"]): {
+            "runId": int(row["id"]),
+            "finishedAt": str(row["finished_at"]),
+            "minProbability": float(row["min_prob"]),
+            "candidateCount": int(row["candidate_count"]),
+            "filteredCount": int(row["filtered_count"]),
+        }
+        for row in run_rows
+    }
+    if not scan_runs:
+        return {}, {}
+
+    run_ids = [detail["runId"] for detail in scan_runs.values()]
+    placeholders = ",".join("?" for _ in run_ids)
+    signal_rows = conn.execute(
+        f"""
+        SELECT run_id, code, target_group, signal_side, probability,
+               signal_time, price, hit_min_prob
+        FROM bsp_probability_scan_signals
+        WHERE run_id IN ({placeholders})
+        ORDER BY probability DESC, signal_time DESC
+        """,
+        run_ids,
+    ).fetchall()
+    scan_signals: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in signal_rows:
+        code = str(row["code"])
+        target_group = str(row["target_group"])
+        by_group = scan_signals.setdefault(code, {})
+        if target_group in by_group:
+            continue
+        by_group[target_group] = {
+            "runId": int(row["run_id"]),
+            "signalSide": str(row["signal_side"]),
+            "probability": float(row["probability"]),
+            "signalTime": str(row["signal_time"] or ""),
+            "price": float(row["price"]),
+            "hitMinProbability": bool(row["hit_min_prob"]),
+        }
+    return scan_runs, scan_signals
 
 
 def _stability_models(
