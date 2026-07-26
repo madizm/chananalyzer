@@ -862,6 +862,7 @@ def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict
         "walk_forward_min_train_samples": args.walk_forward_min_train_samples,
         "walk_forward_min_test_samples": args.walk_forward_min_test_samples,
         "all_codes": bool(args.all),
+        "industry": args.industry,
         "requested_code": args.code,
         "requested_codes": args.codes,
         "code_count": len(codes),
@@ -877,6 +878,7 @@ def parse_args():
     parser.add_argument("--code", default="sz.000001")
     parser.add_argument("--codes", default=None, help="逗号分隔的股票列表；传入后会覆盖 --code。")
     parser.add_argument("--all", action="store_true", help="从缓存数据库读取所有有30M数据的股票。")
+    parser.add_argument("--industry", default=None, help="配合 --all，仅训练 stock_info 中指定行业的标的。")
     parser.add_argument("--signal-side", choices=["buy", "sell"], default="buy", help="训练买点还是卖点识别。buy 使用确认下笔，sell 使用确认上笔。")
     parser.add_argument("--split-time", default=None, help="测试集起始时间，例如 2026-03-01 或 2026/03/01 10:00。")
     parser.add_argument("--begin-time", default="2015-01-01")
@@ -917,7 +919,7 @@ if __name__ == "__main__":
         raise ValueError("--label-task stability 只支持 --label-mode point_in_time")
 
     if args.all:
-        codes = get_stock_list_from_cache(DB_KL_TYPE)
+        codes = get_stock_list_from_cache(DB_KL_TYPE, industry=args.industry)
         if not codes:
             raise ValueError("缓存数据库中没有找到30M股票数据。")
         print(f"从缓存数据库读取股票数量: {len(codes)}")

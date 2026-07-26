@@ -683,23 +683,43 @@ def parse_code_list(code_text: Optional[str]) -> List[str]:
 
 
 def normalize_cache_code(code: str) -> str:
-    code = code.strip().lower()
-    if len(code) == 9 and code[2] == "." and code[:2] in {"sh", "sz"}:
+    code = code.strip()
+    lower_code = code.lower()
+    if len(code) == 9 and code[2] == "." and lower_code[:2] in {"sh", "sz"}:
         return code[3:]
-    if len(code) == 8 and code[:2] in {"sh", "sz"}:
+    if len(code) == 8 and lower_code[:2] in {"sh", "sz"}:
         return code[2:]
+    if "." in code:
+        symbol, market = code.split(".", 1)
+        return f"{symbol.upper()}.{market.upper()}"
     return code
 
 
-def get_stock_list_from_cache(kl_type: str = DB_KL_TYPE) -> List[str]:
-    db_path = ROOT_DIR / "chan.db"
+def get_stock_list_from_cache(
+    kl_type: str = DB_KL_TYPE,
+    industry: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> List[str]:
+    db_path = Path(db_path) if db_path is not None else ROOT_DIR / "chan.db"
     if not db_path.exists():
         return []
     with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            "SELECT DISTINCT code FROM kline_data WHERE kl_type=? ORDER BY code",
-            (kl_type,),
-        ).fetchall()
+        if industry:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT k.code
+                FROM kline_data AS k
+                JOIN stock_info AS s ON s.code = k.code
+                WHERE k.kl_type = ? AND s.industry = ?
+                ORDER BY k.code
+                """,
+                (kl_type, industry),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT code FROM kline_data WHERE kl_type=? ORDER BY code",
+                (kl_type,),
+            ).fetchall()
     return [row[0] for row in rows]
 
 
