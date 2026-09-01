@@ -20,7 +20,9 @@
     { y: 10, label: "极冰", color: "#6b8e23" },
   ];
   var LINE_NAME = { short: "短线均占", mid: "中线均占", long: "长线均占" };
+  var PAIR_LABEL = { "short-mid": "短中", "short-long": "短长", "mid-long": "中长" };
   var LABEL_GAP = 20;
+  var CROSS_LOOKBACK = 5;  // 表格「交叉」列的回看窗口（交易日）
 
   var state = {
     source: "etf",
@@ -78,7 +80,7 @@
     stopPlay();
     state.pinned = state.highlight = null;
     document.querySelector("#rank-table tbody").innerHTML =
-      '<tr><td colspan="10" class="loading">加载中...</td></tr>';
+      '<tr><td colspan="11" class="loading">加载中...</td></tr>';
     fetch("/api/breadth/rotation?source=" + source)
       .then(function (r) { return r.json(); })
       .then(function (data) {
@@ -90,7 +92,7 @@
       })
       .catch(function (e) {
         document.querySelector("#rank-table tbody").innerHTML =
-          '<tr><td colspan="10" class="loading">加载失败: ' + e + "</td></tr>";
+          '<tr><td colspan="11" class="loading">加载失败: ' + e + "</td></tr>";
       });
   }
 
@@ -232,6 +234,32 @@
       if (s) drawSector(s, false);
     }
 
+    // 金叉/死叉标记（▲金叉红 / ▼死叉绿；涉及长线的更大；中位交叉空心降噪）
+    var visibleNames = {};
+    sectors.forEach(function (s) { visibleNames[s.name] = 1; });
+    (state.data.crosses || []).forEach(function (ev) {
+      if (ev.i < start || ev.i > end || !visibleNames[ev.sector]) return;
+      var dimmed = hl && hl !== ev.sector;
+      var strong = ev.zone !== "中位";
+      if (!strong && hl !== ev.sector) return;  // 中位交叉默认隐藏，聚焦行业时才显示
+      var golden = ev.kind === "golden";
+      var size = ev.pair === "short-mid" ? 5 : 7;
+      drawTriangle(ctx, xOf(ev.i), yOf(ev.value), size, golden,
+        golden ? "#f87171" : "#4ade80", strong, dimmed ? 0.1 : strong ? 0.95 : 0.4);
+    });
+    // 双金叉/双死叉序列（中期主升/主跌确认）：星标
+    (state.data.sequences || []).forEach(function (ev) {
+      if (ev.i < start || ev.i > end || !visibleNames[ev.sector]) return;
+      var dimmed = hl && hl !== ev.sector;
+      var up = ev.kind === "double_golden";
+      ctx.globalAlpha = dimmed ? 0.1 : 0.95;
+      ctx.font = "bold 15px Inter, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillStyle = up ? "#ef4444" : "#22c55e";
+      ctx.fillText("★", xOf(ev.i), yOf(ev.value) + 5);
+      ctx.globalAlpha = 1;
+    });
+
     // 右端标签（深色底板 chip，摊开避免重叠）
     var labels = [];
     sectors.forEach(function (s) {
@@ -277,6 +305,36 @@
       ctx.globalAlpha = 1;
       state.labelHits.push({ name: l.name, x0: cx, y0: cy, x1: cx + cw, y1: cy + ch });
     });
+  }
+
+  function drawTriangle(ctx, x, y, size, up, color, filled, alpha) {
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    if (up) {
+      ctx.moveTo(x, y - size); ctx.lineTo(x + size, y + size * 0.7); ctx.lineTo(x - size, y + size * 0.7);
+    } else {
+      ctx.moveTo(x, y + size); ctx.lineTo(x + size, y - size * 0.7); ctx.lineTo(x - size, y - size * 0.7);
+    }
+    ctx.closePath();
+    if (filled) { ctx.fillStyle = color; ctx.fill(); }
+    else { ctx.strokeStyle = color; ctx.lineWidth = 1.2; ctx.stroke(); }
+    ctx.globalAlpha = 1;
+  }
+
+  // 当前日期向前回看，每个行业最近的交叉/序列信号
+  function latestSignalMap() {
+    var end = state.idx, map = {};
+    (state.data.crosses || []).forEach(function (ev) {
+      if (ev.i > end || end - ev.i > CROSS_LOOKBACK) return;
+      var cur = map[ev.sector];
+      if (!cur || ev.i > cur.i) map[ev.sector] = ev;
+    });
+    (state.data.sequences || []).forEach(function (ev) {
+      if (ev.i > end || end - ev.i > CROSS_LOOKBACK) return;
+      var cur = map[ev.sector];
+      if (!cur || ev.i >= cur.i) map[ev.sector] = ev;  // 序列信号优先
+    });
+    return map;
   }
 
   function roundRect(ctx, x, y, w, h, r) {
@@ -395,6 +453,7 @@
     }).filter(Boolean);
     rows.sort(function (a, b) { return b.v - a.v; });
     var hl = state.pinned || state.highlight;
+    var sigMap = latestSignalMap();
     var html = rows.map(function (r, i) {
       var z = zoneOf(r.v);
       var cls = r.up ? "up" : "down";
@@ -405,6 +464,7 @@
         "<td class='" + cls + "' style='font-weight:700'>" + r.v.toFixed(1) + "</td>" +
         "<td class='" + cls + "'>" + (r.up ? "↑" : "↓") + "</td>" +
         "<td><span class='zone " + z.c + "'>" + z.t + "</span></td>" +
+        "<td>" + signalCell(sigMap[r.name], state.idx) + "</td>" +
         "<td>" + (r.pos == null ? "-" : r.pos.toFixed(0)) + "</td>" +
         "<td>" + fmt(r.short) + "</td>" +
         "<td>" + fmt(r.mid) + "</td>" +
@@ -419,6 +479,19 @@
       tr.addEventListener("mouseleave", function () { setHighlight(null, false); });
       tr.addEventListener("click", function () { togglePin(tr.dataset.name); });
     });
+  }
+
+  function signalCell(sig, end) {
+    if (!sig) return "<span class='muted'>-</span>";
+    var ago = end - sig.i;
+    var agoTxt = ago === 0 ? "今日" : ago + "日前";
+    if (sig.kind === "double_golden") return "<span class='zone zone-hot'>主升确认</span> <span class='muted' style='font-size:10px'>" + agoTxt + "</span>";
+    if (sig.kind === "double_dead") return "<span class='zone zone-cold'>主跌确认</span> <span class='muted' style='font-size:10px'>" + agoTxt + "</span>";
+    var golden = sig.kind === "golden";
+    var strong = (golden && sig.zone === "低位") || (!golden && sig.zone === "高位");
+    var txt = (golden ? "金叉·" : "死叉·") + PAIR_LABEL[sig.pair];
+    return "<span class='" + (golden ? "up" : "down") + "'" + (strong ? " style='font-weight:700'" : "") + ">" +
+      txt + "</span> <span class='muted' style='font-size:10px'>" + agoTxt + "</span>";
   }
 
   function fmt(v) { return v == null ? "-" : v.toFixed(1); }

@@ -54,6 +54,14 @@ COEFF_BOTTOM, COEFF_TOP, COEFF_MID = 1.0, 0.6, 0.8
 # 位置分区（0~100）
 ZONE_LABELS = [(75, "过热"), (50, "中枢上"), (25, "冰点"), (10, "极冰"), (0, "极冰")]
 
+# 交叉信号分区：低位金叉 / 高位死叉 才是有效信号（卢老师: 长线 35 以下金叉效果更明显）
+CROSS_LOW_ZONE = 35.0
+CROSS_HIGH_ZONE = 65.0
+CROSS_PAIRS = (("short", "mid"), ("short", "long"), ("mid", "long"))
+# 双金叉/双死叉（中期主升/主跌）确认参数
+DOUBLE_CROSS_WINDOW = 20  # 短×长 与 中×长 两次交叉的最大间隔（交易日）
+LONG_TURN_CONFIRM = 5  # 长线在第二次交叉后 N 日内转向即确认
+
 # 平滑 warmup：双线 EMA 平滑需要的前置交易日，该区间数值失真
 WARMUP_DAYS = 20
 
@@ -309,6 +317,105 @@ class IndustryBreadth:
             snap[f"{line}_dir"] = np.where(snap[f"{line}_up"], "↑", "↓")
             snap[f"{line}_zone"] = snap[line].map(zone_of)
         return snap.sort_values("short", ascending=False).reset_index(drop=True)
+
+
+# ----------------------------------------------------------------------
+# 交叉信号检测（金叉 / 死叉 / 双金叉主升 / 双死叉主跌）
+# ----------------------------------------------------------------------
+
+
+def _pair_cross(g: pd.DataFrame, a: str, b: str):
+    """返回 a 上穿/下穿 b 的布尔数组（金叉: a 由下方穿越到上方）"""
+    diff = (g[a] - g[b]).to_numpy(dtype=float)
+    prev = np.r_[np.nan, diff[:-1]]
+    golden = (prev <= 0) & (diff > 0)
+    dead = (prev >= 0) & (diff < 0)
+    return golden, dead
+
+
+def _cross_zone(value: float) -> str:
+    if value < CROSS_LOW_ZONE:
+        return "低位"
+    if value >= CROSS_HIGH_ZONE:
+        return "高位"
+    return "中位"
+
+
+def detect_crosses(df: pd.DataFrame) -> pd.DataFrame:
+    """检测短/中/长三线两两交叉事件
+    返回列: date, sector, pair(short-mid/short-long/mid-long),
+            kind(golden/dead), zone(低位/中位/高位), value(两线均值)
+    """
+    events = []
+    for sector, g in df.groupby("sector"):
+        g = g.sort_values("date").reset_index(drop=True)
+        for a, b in CROSS_PAIRS:
+            golden, dead = _pair_cross(g, a, b)
+            zone_val = ((g[a] + g[b]) / 2).to_numpy()
+            for kind, mask in (("golden", golden), ("dead", dead)):
+                for i in np.where(mask)[0]:
+                    events.append(
+                        {
+                            "date": g["date"].iloc[i],
+                            "sector": sector,
+                            "pair": f"{a}-{b}",
+                            "kind": kind,
+                            "zone": _cross_zone(zone_val[i]),
+                            "value": zone_val[i],
+                        }
+                    )
+    return pd.DataFrame(events)
+
+
+def detect_double_crosses(
+    df: pd.DataFrame,
+    window: int = DOUBLE_CROSS_WINDOW,
+    confirm: int = LONG_TURN_CONFIRM,
+) -> pd.DataFrame:
+    """检测双金叉（中期主升）/ 双死叉（中期主跌）确认信号
+    主升确认: 短线上穿长线后 window 个交易日内中线也上穿长线，且长线在 confirm 日内转升。
+    主跌确认: 镜像。zone 按第二次交叉时的长线值划分（低位<35 效果最佳）。
+
+    返回列: date, sector, kind(double_golden/double_dead), zone, value(长线值)
+    """
+    events = []
+    for sector, g in df.groupby("sector"):
+        g = g.sort_values("date").reset_index(drop=True)
+        sg, sd = _pair_cross(g, "short", "long")
+        mg, md = _pair_cross(g, "mid", "long")
+        long_arr = g["long"].to_numpy(dtype=float)
+        long_diff = np.r_[np.nan, np.diff(long_arr)]
+        for p2 in np.where(mg)[0]:
+            prev = [p1 for p1 in np.where(sg)[0] if 0 < p2 - p1 <= window]
+            if not prev:
+                continue
+            if not np.any(long_diff[p2 : p2 + confirm + 1] > 0):
+                continue
+            events.append(
+                {
+                    "date": g["date"].iloc[p2],
+                    "sector": sector,
+                    "kind": "double_golden",
+                    "zone": _cross_zone(long_arr[p2]),
+                    "value": long_arr[p2],
+                }
+            )
+        for p2 in np.where(md)[0]:
+            prev = [p1 for p1 in np.where(sd)[0] if 0 < p2 - p1 <= window]
+            if not prev:
+                continue
+            if not np.any(long_diff[p2 : p2 + confirm + 1] < 0):
+                continue
+            events.append(
+                {
+                    "date": g["date"].iloc[p2],
+                    "sector": sector,
+                    "kind": "double_dead",
+                    "zone": _cross_zone(long_arr[p2]),
+                    "value": long_arr[p2],
+                }
+            )
+    return pd.DataFrame(events)
 
 
 def _f(v) -> Optional[float]:

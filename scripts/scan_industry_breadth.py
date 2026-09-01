@@ -40,8 +40,12 @@ from ChanAnalyzer.breadth import (
     LINE_CHOICES,
     WARMUP_DAYS,
     IndustryBreadth,
+    detect_crosses,
+    detect_double_crosses,
     zone_of,
 )
+
+PAIR_LABEL = {"short-mid": "短×中", "short-long": "短×长", "mid-long": "中×长"}
 
 LINE_NAME = {"short": "短线均占(N=5)", "mid": "中线均占(N=13)", "long": "长线均占(N=55)"}
 
@@ -201,6 +205,39 @@ def plot_sector_detail(df: pd.DataFrame, sector: str, out_path: Path, days: int)
         st = DETAIL_LINE_STYLE[line]
         _plot_line_segments(ax1, x, g[line].to_numpy(dtype=float), st["up"], st["down"], st["width"], st["name"])
 
+    # 金叉/死叉标记（短×中 为主要情绪反转信号，其余对的交叉用更大标记）
+    crosses = detect_crosses(g)
+    g_dates = g["date"].reset_index(drop=True)
+    for _, ev in crosses.iterrows():
+        xi = int(g_dates.searchsorted(ev["date"]))
+        is_golden = ev["kind"] == "golden"
+        big = ev["pair"] != "short-mid"
+        ax1.scatter(
+            xi,
+            ev["value"],
+            marker="^" if is_golden else "v",
+            s=90 if big else 45,
+            c="#D62728" if is_golden else "#2CA02C",
+            edgecolors="white",
+            linewidths=0.5,
+            zorder=5,
+            alpha=1.0 if ev["zone"] != "中位" else 0.45,
+        )
+    seqs = detect_double_crosses(g)
+    for _, ev in seqs.iterrows():
+        xi = int(g_dates.searchsorted(ev["date"]))
+        is_up = ev["kind"] == "double_golden"
+        ax1.scatter(
+            xi,
+            ev["value"],
+            marker="*",
+            s=260,
+            c="#D62728" if is_up else "#2CA02C",
+            edgecolors="white",
+            linewidths=0.6,
+            zorder=6,
+        )
+
     for y, label, color in REF_LINES:
         ax1.axhline(y, linestyle="--", linewidth=0.8, color=color, alpha=0.6)
         ax1.text(len(g) - 1, y + 0.8, f" {label}", color=color, fontsize=9, va="bottom")
@@ -254,6 +291,37 @@ def print_snapshot(snap: pd.DataFrame):
         print("三线共振满仓信号:", "、".join(full_pos["sector"]))
 
 
+def print_cross_signals(df: pd.DataFrame, days: int = 5, show_all: bool = False):
+    """打印最近 N 个交易日的交叉信号（金叉/死叉/双交叉序列）
+
+    默认只显示有效信号：低位金叉 ✅、高位死叉 🔻、双交叉序列；
+    show_all=True 时显示全部交叉（中位交叉多为噪声）。
+    """
+    dates = sorted(df["date"].unique())[-days:]
+    crosses = detect_crosses(df)
+    seqs = detect_double_crosses(df)
+    recent = crosses[crosses["date"].isin(dates)]
+    if not show_all:
+        recent = recent[
+            ((recent["kind"] == "golden") & (recent["zone"] == "低位"))
+            | ((recent["kind"] == "dead") & (recent["zone"] == "高位"))
+        ]
+    recent_seqs = seqs[seqs["date"].isin(dates)] if len(seqs) else seqs
+
+    print(f"\n--- 交叉信号（近 {days} 个交易日{'，全部' if show_all else '，仅有效信号'}）---")
+    if len(recent_seqs):
+        for _, ev in recent_seqs.sort_values("date").iterrows():
+            tag = "🌟 中期主升确认（双金叉+长线翻红）" if ev["kind"] == "double_golden" else "⚠️ 中期主跌确认（双死叉+长线翻绿）"
+            print(f"  {pd.Timestamp(ev['date']).strftime('%m-%d')}  {ev['sector']:<14} {tag}  长线={ev['value']:.1f}({ev['zone']})")
+    if len(recent):
+        for _, ev in recent.sort_values("date").iterrows():
+            kind = "金叉" if ev["kind"] == "golden" else "死叉"
+            mark = "✅" if (ev["kind"] == "golden" and ev["zone"] == "低位") else ("🔻" if (ev["kind"] == "dead" and ev["zone"] == "高位") else "·")
+            print(f"  {pd.Timestamp(ev['date']).strftime('%m-%d')}  {ev['sector']:<14} {PAIR_LABEL[ev['pair']]}{kind:<4} {ev['zone']:<3} 值={ev['value']:.1f} {mark}")
+    if not len(recent) and not len(recent_seqs):
+        print("  无")
+
+
 def main():
     parser = argparse.ArgumentParser(description="行业均占 / 行业轮动扫描")
     parser.add_argument("--source", choices=["etf", "industry"], default="etf", help="板块口径：etf=37个ETF成分股板块，industry=东财行业")
@@ -266,6 +334,8 @@ def main():
     parser.add_argument("--save-db", action="store_true", help="结果写入 industry_breadth_daily 表（按口径全量替换）")
     parser.add_argument("--sector", nargs="+", default=None, help="输出指定行业的三线+仓位详情图（可多个）")
     parser.add_argument("--sector-days", type=int, default=250, help="详情图显示最近 N 个交易日（默认 250，0=全部）")
+    parser.add_argument("--cross-days", type=int, default=5, help="交叉信号回看最近 N 个交易日（默认 5）")
+    parser.add_argument("--cross-all", action="store_true", help="显示全部交叉（默认只显示低位金叉/高位死叉/双交叉序列）")
     args = parser.parse_args()
 
     ib = IndustryBreadth()
@@ -283,6 +353,7 @@ def main():
 
     snap = IndustryBreadth.latest_snapshot(df)
     print_snapshot(snap)
+    print_cross_signals(df, days=args.cross_days, show_all=args.cross_all)
 
     outdir = Path(args.outdir)
     if args.save_csv:

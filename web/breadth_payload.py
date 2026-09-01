@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 from typing import Dict, List
+import pandas as pd
+
 
 logger = logging.getLogger(__name__)
 
@@ -73,4 +75,42 @@ def build_breadth_payload(source: str = "etf") -> Dict:
         s["long"][i] = r.long
         s["position"][i] = r.position
 
-    return {"source": source, "dates": dates, "sectors": list(sectors.values())}
+    payload = {"source": source, "dates": dates, "sectors": list(sectors.values())}
+    payload["crosses"], payload["sequences"] = _calc_signals(rows, date_idx)
+    return payload
+
+
+def _calc_signals(rows, date_idx: Dict[str, int]):
+    """基于库内三线数据检测交叉事件与双交叉序列（派生数据，不入库）"""
+    from ChanAnalyzer.breadth import detect_crosses, detect_double_crosses
+
+    df = pd.DataFrame(
+        [
+            {"sector": r.sector, "date": r.date, "short": r.short, "mid": r.mid, "long": r.long}
+            for r in rows
+        ]
+    )
+    crosses = detect_crosses(df)
+    seqs = detect_double_crosses(df)
+    cross_list = [
+        {
+            "sector": ev.sector,
+            "i": date_idx[ev.date],
+            "pair": ev.pair,
+            "kind": ev.kind,
+            "zone": ev.zone,
+            "value": round(float(ev.value), 2),
+        }
+        for ev in crosses.itertuples()
+    ]
+    seq_list = [
+        {
+            "sector": ev.sector,
+            "i": date_idx[ev.date],
+            "kind": ev.kind,
+            "zone": ev.zone,
+            "value": round(float(ev.value), 2),
+        }
+        for ev in seqs.itertuples()
+    ]
+    return cross_list, seq_list
