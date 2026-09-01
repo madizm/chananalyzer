@@ -1,0 +1,25 @@
+@echo off
+setlocal
+
+cd /d D:\workspace-python\chananalyzer
+
+if not exist logs mkdir logs
+set LOG_FILE=logs\daily_1830_task.log
+
+echo ================================================== >> "%LOG_FILE%"
+echo [%date% %time%] Start daily update and BSP scan >> "%LOG_FILE%"
+
+python .\scripts\update_data.py --all --kl-types DAY 30M 15M --data-source tdx --with-breadth >> "%LOG_FILE%" 2>&1
+if errorlevel 1 (
+    echo [%date% %time%] update_data.py failed, exit code %errorlevel% >> "%LOG_FILE%"
+    exit /b %errorlevel%
+)
+
+python .\Debug\scan_bsp_probability.py --target-group second --min-prob 0.7 --all >> "%LOG_FILE%" 2>&1
+if errorlevel 1 (
+    echo [%date% %time%] scan_bsp_probability.py failed, exit code %errorlevel% >> "%LOG_FILE%"
+    exit /b %errorlevel%
+)
+
+echo [%date% %time%] Finished successfully >> "%LOG_FILE%"
+exit /b 0

@@ -6,6 +6,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from .breadth_payload import build_breadth_payload
 from .chart_payload import build_chart_request, build_payload, payload_cache
 from .index_payload import build_index_dashboard
 from .sequence_payload import build_sequence_dashboard, list_sequence_runs
@@ -50,6 +51,20 @@ def signals_page():
 @app.get("/sequence", include_in_schema=False)
 def sequence_page():
     return FileResponse(STATIC_DIR / "sequence.html")
+
+
+@app.get("/breadth", include_in_schema=False)
+def breadth_page():
+    return FileResponse(STATIC_DIR / "breadth.html")
+
+
+@app.get("/api/breadth/rotation")
+def breadth_rotation(
+    source: str = Query("etf", description="板块口径：etf / industry"),
+):
+    if source not in ("etf", "industry"):
+        raise HTTPException(status_code=400, detail="source 仅支持 etf / industry")
+    return build_breadth_payload(source)
 
 
 @app.get("/api/chart/payload")

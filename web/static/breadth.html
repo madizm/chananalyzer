@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>行业均占 · 轮动回放</title>
+  <style>
+    :root { font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif; color: #e2e8f0; background: #07111f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(circle at 15% 0%, #17345b 0, transparent 33%), radial-gradient(circle at 85% 5%, #164e63 0, transparent 28%), #07111f; }
+    a { color: inherit; }
+    .shell { width: min(1600px, calc(100% - 32px)); margin: 0 auto; padding: 24px 0 48px; }
+    .nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+    .brand { font-size: 13px; letter-spacing: .18em; color: #67e8f9; text-transform: uppercase; }
+    .nav-links { display: flex; gap: 18px; font-size: 13px; color: #94a3b8; }
+    .nav-links a { text-decoration: none; }
+    .nav-links a.active { color: #67e8f9; }
+    .panel { border: 1px solid rgba(148,163,184,.18); background: rgba(15,23,42,.72); backdrop-filter: blur(16px); border-radius: 20px; overflow: hidden; box-shadow: 0 24px 80px rgba(0,0,0,.2); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid rgba(148,163,184,.14); }
+    .controls label { font-size: 12px; color: #64748b; }
+    select, button { height: 36px; border: 1px solid #334155; border-radius: 9px; padding: 0 12px; outline: none; background: #0b1627; color: #e2e8f0; font-size: 13px; }
+    button { cursor: pointer; }
+    button:hover { border-color: #155e75; color: #67e8f9; }
+    .view-tabs { display: flex; border: 1px solid #334155; border-radius: 9px; overflow: hidden; }
+    .view-tabs button { border: none; border-radius: 0; }
+    .view-tabs button.active { background: #155e75; color: #a5f3fc; }
+    #play-btn.playing { border-color: rgba(239,68,68,.55); color: #fca5a5; }
+    #date-slider { flex: 1; min-width: 180px; accent-color: #22d3ee; }
+    #date-label { min-width: 96px; font-size: 14px; font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }
+    .chart-wrap { padding: 8px 8px 4px; position: relative; }
+    canvas { display: block; width: 100%; }
+    #hover-tip { position: absolute; pointer-events: none; display: none; padding: 5px 9px; border: 1px solid #334155; border-radius: 8px; background: rgba(11,22,39,.95); font-size: 12px; color: #e2e8f0; white-space: nowrap; z-index: 5; }
+    .hint { padding: 0 20px 14px; color: #64748b; font-size: 12px; }
+    .hint b { color: #94a3b8; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { padding: 10px 14px; background: #101c2e; color: #64748b; font-size: 11px; font-weight: 600; text-align: right; }
+    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+    td { padding: 8px 14px; border-top: 1px solid rgba(148,163,184,.09); font-variant-numeric: tabular-nums; text-align: right; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: rgba(30,41,59,.58); }
+    tbody tr.hl { background: rgba(21,94,117,.25); }
+    .up { color: #f87171; }
+    .down { color: #4ade80; }
+    .zone { display: inline-block; min-width: 44px; padding: 2px 8px; border-radius: 999px; font-size: 11px; text-align: center; }
+    .zone-hot { color: #fca5a5; background: rgba(220,38,38,.18); }
+    .zone-up { color: #fdba74; background: rgba(234,88,12,.16); }
+    .zone-mid { color: #fde68a; background: rgba(217,119,6,.14); }
+    .zone-cold { color: #86efac; background: rgba(22,163,74,.16); }
+    .zone-ice { color: #67e8f9; background: rgba(8,145,178,.18); }
+    .loading { padding: 60px 0; text-align: center; color: #64748b; }
+    .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="nav">
+      <span class="brand">ChanAnalyzer · 行业均占</span>
+      <nav class="nav-links">
+        <a href="/chart">K线图</a>
+        <a href="/indices">指数看板</a>
+        <a href="/signals">信号</a>
+        <a href="/sequence">序列</a>
+        <a class="active" href="/breadth">行业轮动</a>
+      </nav>
+    </div>
+
+    <div class="panel">
+      <div class="controls">
+        <div class="view-tabs">
+          <button id="view-lines" class="active">折线图</button>
+          <button id="view-heatmap">热力图</button>
+        </div>
+        <label>口径</label>
+        <select id="source-sel">
+          <option value="etf">ETF行业雷达(37)</option>
+          <option value="industry">东财行业(111)</option>
+        </select>
+        <label>线型</label>
+        <select id="line-sel">
+          <option value="short">短线均占(N=5)</option>
+          <option value="mid">中线均占(N=13)</option>
+          <option value="long">长线均占(N=55)</option>
+        </select>
+        <label>显示</label>
+        <select id="topn-sel">
+          <option value="10">Top 10</option>
+          <option value="15" selected>Top 15</option>
+          <option value="20">Top 20</option>
+          <option value="0">全部</option>
+        </select>
+        <label>窗口</label>
+        <select id="window-sel">
+          <option value="60" selected>60日</option>
+          <option value="120">120日</option>
+          <option value="250">250日</option>
+          <option value="0">全部</option>
+        </select>
+        <button id="play-btn">▶ 回放</button>
+        <input id="date-slider" type="range" min="0" max="0" value="0" />
+        <span id="date-label">-</span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="chart"></canvas>
+        <div id="hover-tip"></div>
+      </div>
+      <div class="hint">
+        实线=均占向上，虚线=向下；悬停或点击右侧标签 / 表格行可聚焦单个行业。<b>位置</b>（冰买热卖）与<b>方向</b>代表胜率；某行业线快速<b>上穿多个行业</b>时为该周期领头行业，代表赔率。热力图视图更适合观察整体轮动节奏。
+      </div>
+      <div style="overflow:auto; max-height: 420px;">
+        <table id="rank-table">
+          <thead>
+            <tr><th>#</th><th>行业</th><th>均占</th><th>方向</th><th>位置</th><th>仓位%</th><th>短线</th><th>中线</th><th>长线</th><th>股票数</th></tr>
+          </thead>
+          <tbody><tr><td colspan="10" class="loading">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+  <script src="/static/breadth.js?v=20260901-2"></script>
+</body>
+</html>

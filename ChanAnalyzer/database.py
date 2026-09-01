@@ -299,3 +299,48 @@ class ScanSignal(Base):
         Index("idx_scan_signals_run_id", "run_id"),
         Index("idx_scan_signals_code", "code"),
     )
+
+
+class IndustryBreadthDaily(Base):
+    """行业均占（市场宽度）日线指标
+
+    由 scripts/scan_industry_breadth.py --save-db 或 update_data.py --with-breadth 写入。
+    复刻通达信「行业均占」公式：jz* 为原始均占(0~100)，short/mid/long 为三线（短/中线经放大），
+    position 为板块仓位(0~100)。
+    """
+
+    __tablename__ = "industry_breadth_daily"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    date = Column(String(10), nullable=False)  # 交易日 YYYY-MM-DD
+    source = Column(String(20), nullable=False)  # 板块口径: etf / industry
+    sector = Column(String(50), nullable=False)  # 板块名称
+    stock_cnt = Column(Integer, nullable=False, default=0)  # 成分股数量
+
+    # 原始均占：板块内站上对应均线的股票比例(0~100)
+    jz5 = Column(Float, nullable=True)
+    jz13 = Column(Float, nullable=True)
+    jz21 = Column(Float, nullable=True)
+    jz34 = Column(Float, nullable=True)
+    jz55 = Column(Float, nullable=True)
+
+    # 三线（短线/中线经放大处理，可超出 0~100）
+    short = Column(Float, nullable=True)
+    mid = Column(Float, nullable=True)
+    long = Column(Float, nullable=True)
+
+    # 三线方向: 1=向上, 0=向下
+    short_up = Column(Integer, nullable=False, default=0)
+    mid_up = Column(Integer, nullable=False, default=0)
+    long_up = Column(Integer, nullable=False, default=0)
+
+    # 板块仓位(0~100)
+    position = Column(Float, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("date", "source", "sector", name="uix_breadth_date_source_sector"),
+        Index("idx_breadth_source_date", "source", "date"),
+    )

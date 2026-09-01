@@ -713,6 +713,11 @@ def main():
     parser.add_argument(
         "--only-missing", action="store_true", help="只补齐已缓存日线中的历史缺失区间"
     )
+    parser.add_argument(
+        "--with-breadth",
+        action="store_true",
+        help="更新完成后重算行业均占（ETF+东财行业两种口径）并写入 industry_breadth_daily 表",
+    )
 
     args = parser.parse_args()
 
@@ -779,6 +784,16 @@ def main():
             print("\n提示: 使用 --codes 指定股票，或 --all 更新所有已缓存股票")
     finally:
         api_class.do_close()
+
+    if args.with_breadth and "DAY" in args.kl_types:
+        from ChanAnalyzer.breadth import IndustryBreadth
+
+        ib = IndustryBreadth()
+        for source in ("etf", "industry"):
+            sectors = ib.load_sectors(source)
+            df = ib.calc(sectors)
+            n = ib.save_to_db(df, source)
+            logger.info(f"行业均占已重算入库: source={source}, {len(sectors)} 个板块, {n} 行")
 
 
 if __name__ == "__main__":
