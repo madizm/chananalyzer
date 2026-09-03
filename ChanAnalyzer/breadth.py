@@ -65,6 +65,9 @@ LONG_TURN_CONFIRM = 5  # 长线在第二次交叉后 N 日内转向即确认
 # 平滑 warmup：双线 EMA 平滑需要的前置交易日，该区间数值失真
 WARMUP_DAYS = 20
 
+# 斜率（赔率信号）默认窗口：N 日均占变动 + N 日排名变化（卢老师: 穿越多个行业向上=领头行业）
+SLOPE_WINDOW = 5
+
 # 行业轮动图的行业 -> 颜色 与卢老师公式保持一致（部分），颜色按 matplotlib 近似
 LINE_CHOICES = ("short", "mid", "long")  # 对应通达信参数 N=5 / 13 / 55
 
@@ -309,14 +312,34 @@ class IndustryBreadth:
     # 快照与排行
     # ------------------------------------------------------------------
     @staticmethod
-    def latest_snapshot(df: pd.DataFrame, warmup_days: int = WARMUP_DAYS) -> pd.DataFrame:
-        """最新交易日各行业快照，附带方向箭头和位置分区"""
+    def latest_snapshot(
+        df: pd.DataFrame,
+        warmup_days: int = WARMUP_DAYS,
+        line: str = "short",
+        slope_window: int = SLOPE_WINDOW,
+    ) -> pd.DataFrame:
+        """最新交易日各行业快照：方向箭头、位置分区、N 日斜率与排名变化（赔率信号）
+        新增列：
+            chg:      line 线近 slope_window 个交易日的总变动（斜率的直观度量）
+            rank_chg: 近 slope_window 个交易日排名上升的名次（>0 = 穿越了多少个行业）
+        """
         last_date = df["date"].max()
         snap = df[df["date"] == last_date].copy()
-        for line in ("short", "mid", "long"):
-            snap[f"{line}_dir"] = np.where(snap[f"{line}_up"], "↑", "↓")
-            snap[f"{line}_zone"] = snap[line].map(zone_of)
-        return snap.sort_values("short", ascending=False).reset_index(drop=True)
+        for ln in ("short", "mid", "long"):
+            snap[f"{ln}_dir"] = np.where(snap[f"{ln}_up"], "↑", "↓")
+            snap[f"{ln}_zone"] = snap[ln].map(zone_of)
+
+        dates = sorted(df["date"].unique())
+        if len(dates) > slope_window:
+            prev = df[df["date"] == dates[-1 - slope_window]].set_index("sector")[line]
+            snap["chg"] = snap[line] - snap["sector"].map(prev)
+            rank_now = snap[line].rank(ascending=False)
+            rank_prev = prev.rank(ascending=False)
+            snap["rank_chg"] = snap["sector"].map(rank_prev) - rank_now
+        else:
+            snap["chg"] = np.nan
+            snap["rank_chg"] = np.nan
+        return snap.sort_values(line, ascending=False).reset_index(drop=True)
 
 
 # ----------------------------------------------------------------------

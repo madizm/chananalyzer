@@ -264,14 +264,17 @@ def plot_sector_detail(df: pd.DataFrame, sector: str, out_path: Path, days: int)
     plt.close(fig)
 
 
-def print_snapshot(snap: pd.DataFrame):
-    """打印最新交易日行业排行表"""
+def print_snapshot(snap: pd.DataFrame, slope_window: int = 5):
+    """打印最新交易日行业排行表（含 N 日斜率与排名变化）"""
     cols = ["sector", "stock_cnt", "short", "short_dir", "mid", "mid_dir", "long", "long_dir", "position"]
     tbl = snap[cols].copy()
     tbl.columns = ["行业", "股票数", "短线", "向", "中线", "向", "长线", "向", "仓位"]
     for c in ("短线", "中线", "长线", "仓位"):
         tbl[c] = tbl[c].map(lambda v: f"{v:6.1f}")
     tbl.insert(6, "短区", snap["short"].map(zone_of))
+    if "chg" in snap:
+        tbl[f"{slope_window}日变动"] = snap["chg"].map(lambda v: "-" if pd.isna(v) else f"{v:+.1f}")
+        tbl["排名变化"] = snap["rank_chg"].map(lambda v: "-" if pd.isna(v) else f"{int(v):+d}")
     print(f"\n=== 行业均占排行（{pd.Timestamp(snap['date'].iloc[0]).strftime('%Y-%m-%d')}，按短线排序）===")
     print(tbl.to_string(index=False))
 
@@ -289,6 +292,15 @@ def print_snapshot(snap: pd.DataFrame):
     full_pos = snap[snap["position"] >= 80]
     if len(full_pos):
         print("三线共振满仓信号:", "、".join(full_pos["sector"]))
+
+    # 斜率榜：近 N 日排名上升最快的行业（卢老师: 穿越多个行业向上 = 领头行业，代表赔率）
+    if "rank_chg" in snap:
+        climbers = snap[(snap["rank_chg"] > 0) & snap["short_up"]].nlargest(5, "rank_chg")
+        if len(climbers):
+            print(
+                "🚀 排名快升（赔率信号，领头行业候选）:",
+                "、".join(f"{r.sector}(+{int(r.rank_chg)}名,变动{r.chg:+.1f})" for r in climbers.itertuples()),
+            )
 
 
 def print_cross_signals(df: pd.DataFrame, days: int = 5, show_all: bool = False):
@@ -336,6 +348,7 @@ def main():
     parser.add_argument("--sector-days", type=int, default=250, help="详情图显示最近 N 个交易日（默认 250，0=全部）")
     parser.add_argument("--cross-days", type=int, default=5, help="交叉信号回看最近 N 个交易日（默认 5）")
     parser.add_argument("--cross-all", action="store_true", help="显示全部交叉（默认只显示低位金叉/高位死叉/双交叉序列）")
+    parser.add_argument("--slope-window", type=int, default=5, help="斜率/排名变化的回看窗口 N 个交易日（默认 5）")
     args = parser.parse_args()
 
     ib = IndustryBreadth()
@@ -351,8 +364,8 @@ def main():
         n = ib.save_to_db(df, args.source)
         print(f"已入库 {n} 行 -> industry_breadth_daily (source={args.source})")
 
-    snap = IndustryBreadth.latest_snapshot(df)
-    print_snapshot(snap)
+    snap = IndustryBreadth.latest_snapshot(df, line=args.line, slope_window=args.slope_window)
+    print_snapshot(snap, slope_window=args.slope_window)
     print_cross_signals(df, days=args.cross_days, show_all=args.cross_all)
 
     outdir = Path(args.outdir)

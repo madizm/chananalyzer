@@ -23,6 +23,8 @@
   var PAIR_LABEL = { "short-mid": "短中", "short-long": "短长", "mid-long": "中长" };
   var LABEL_GAP = 20;
   var CROSS_LOOKBACK = 5;  // 表格「交叉」列的回看窗口（交易日）
+  var SLOPE_WINDOW = 5;    // 斜率/排名变化窗口（交易日）
+  var ROCKET_RANK_CHG = 5; // 排名上升 >= N 名时标签加 🚀（穿越多个行业 = 领头行业）
 
   var state = {
     source: "etf",
@@ -30,6 +32,7 @@
     window: 60,
     topN: 15,
     view: "lines",
+    sortBy: "value",
     idx: 0,
     playing: false,
     timer: null,
@@ -80,7 +83,7 @@
     stopPlay();
     state.pinned = state.highlight = null;
     document.querySelector("#rank-table tbody").innerHTML =
-      '<tr><td colspan="11" class="loading">加载中...</td></tr>';
+      '<tr><td colspan="13" class="loading">加载中...</td></tr>';
     fetch("/api/breadth/rotation?source=" + source)
       .then(function (r) { return r.json(); })
       .then(function (data) {
@@ -92,7 +95,7 @@
       })
       .catch(function (e) {
         document.querySelector("#rank-table tbody").innerHTML =
-          '<tr><td colspan="11" class="loading">加载失败: ' + e + "</td></tr>";
+          '<tr><td colspan="13" class="loading">加载失败: ' + e + "</td></tr>";
       });
   }
 
@@ -260,14 +263,16 @@
       ctx.globalAlpha = 1;
     });
 
-    // 右端标签（深色底板 chip，摊开避免重叠）
+    // 右端标签（深色底板 chip，摊开避免重叠；排名快升的行业加 🚀）
+    var srLabels = slopeRank(end);
     var labels = [];
     sectors.forEach(function (s) {
       var v = s[line][end];
       if (v == null) return;
       var prev = end > 0 ? s[line][end - 1] : null;
       var arrow = prev == null ? "" : v >= prev ? "↑" : "↓";
-      labels.push({ name: s.name, v: v, text: s.name + " " + v.toFixed(1) + arrow, color: colorOf(all, s.name) });
+      var rocket = srLabels[s.name] && srLabels[s.name].rankChg >= ROCKET_RANK_CHG ? " 🚀" : "";
+      labels.push({ name: s.name, v: v, text: s.name + " " + v.toFixed(1) + arrow + rocket, color: colorOf(all, s.name) });
     });
     labels.sort(function (a, b) { return a.v - b.v; });
     var yTop = padT + 10, yBot = padT + plotH - 10;
@@ -319,6 +324,30 @@
     if (filled) { ctx.fillStyle = color; ctx.fill(); }
     else { ctx.strokeStyle = color; ctx.lineWidth = 1.2; ctx.stroke(); }
     ctx.globalAlpha = 1;
+  }
+
+  // 斜率与排名变化：当前日期 vs SLOPE_WINDOW 日前（卢老师: 穿越多个行业向上 = 领头行业/赔率）
+  function slopeRank(end) {
+    var line = state.line, prevIdx = end - SLOPE_WINDOW, out = {};
+    if (prevIdx < 0) return out;
+    var rankOf = function (idx) {
+      var arr = [];
+      state.data.sectors.forEach(function (s) {
+        var v = s[line][idx];
+        if (v != null) arr.push({ name: s.name, v: v });
+      });
+      arr.sort(function (a, b) { return b.v - a.v; });
+      var m = {};
+      arr.forEach(function (e, i) { m[e.name] = i + 1; });
+      return m;
+    };
+    var rankNow = rankOf(end), rankPrev = rankOf(prevIdx);
+    state.data.sectors.forEach(function (s) {
+      var v0 = s[line][prevIdx], v1 = s[line][end];
+      if (v0 == null || v1 == null) return;
+      out[s.name] = { chg: v1 - v0, rankChg: (rankPrev[s.name] || 0) - (rankNow[s.name] || 0) };
+    });
+    return out;
   }
 
   // 当前日期向前回看，每个行业最近的交叉/序列信号
@@ -445,13 +474,17 @@
   // ----------------------------------------------------------------
   function renderTable() {
     var line = state.line, end = state.idx;
+    var sr = slopeRank(end);
     var rows = state.data.sectors.map(function (s) {
       var v = s[line][end];
       if (v == null) return null;
       var prev = end > 0 ? s[line][end - 1] : null;
-      return { name: s.name, v: v, up: prev == null ? true : v >= prev, pos: s.position[end], short: s.short[end], mid: s.mid[end], long: s.long[end], cnt: s.stock_cnt };
+      var e = sr[s.name] || {};
+      return { name: s.name, v: v, up: prev == null ? true : v >= prev, pos: s.position[end], short: s.short[end], mid: s.mid[end], long: s.long[end], cnt: s.stock_cnt, chg: e.chg, rankChg: e.rankChg };
     }).filter(Boolean);
-    rows.sort(function (a, b) { return b.v - a.v; });
+    if (state.sortBy === "chg") rows.sort(function (a, b) { return (b.chg == null ? -1e9 : b.chg) - (a.chg == null ? -1e9 : a.chg); });
+    else if (state.sortBy === "rank") rows.sort(function (a, b) { return (b.rankChg == null ? -1e9 : b.rankChg) - (a.rankChg == null ? -1e9 : a.rankChg); });
+    else rows.sort(function (a, b) { return b.v - a.v; });
     var hl = state.pinned || state.highlight;
     var sigMap = latestSignalMap();
     var html = rows.map(function (r, i) {
@@ -465,6 +498,8 @@
         "<td class='" + cls + "'>" + (r.up ? "↑" : "↓") + "</td>" +
         "<td><span class='zone " + z.c + "'>" + z.t + "</span></td>" +
         "<td>" + signalCell(sigMap[r.name], state.idx) + "</td>" +
+        "<td class='" + (r.chg == null ? "" : r.chg >= 0 ? "up" : "down") + "'>" + (r.chg == null ? "-" : (r.chg >= 0 ? "+" : "") + r.chg.toFixed(1)) + "</td>" +
+        "<td class='" + (r.rankChg == null ? "" : r.rankChg > 0 ? "up" : r.rankChg < 0 ? "down" : "") + "'>" + (r.rankChg == null ? "-" : r.rankChg > 0 ? "+" + r.rankChg : r.rankChg) + (r.rankChg >= ROCKET_RANK_CHG ? " 🚀" : "") + "</td>" +
         "<td>" + (r.pos == null ? "-" : r.pos.toFixed(0)) + "</td>" +
         "<td>" + fmt(r.short) + "</td>" +
         "<td>" + fmt(r.mid) + "</td>" +
@@ -601,6 +636,10 @@
   });
   document.getElementById("topn-sel").addEventListener("change", function (e) {
     state.topN = parseInt(e.target.value, 10);
+    render();
+  });
+  document.getElementById("sort-sel").addEventListener("change", function (e) {
+    state.sortBy = e.target.value;
     render();
   });
   document.getElementById("view-lines").addEventListener("click", function () {

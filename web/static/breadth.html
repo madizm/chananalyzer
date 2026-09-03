@@ -95,6 +95,12 @@
           <option value="250">250日</option>
           <option value="0">全部</option>
         </select>
+        <label>排序</label>
+        <select id="sort-sel">
+          <option value="value" selected>按当前值</option>
+          <option value="chg">按5日变动</option>
+          <option value="rank">按排名变化</option>
+        </select>
         <button id="play-btn">▶ 回放</button>
         <input id="date-slider" type="range" min="0" max="0" value="0" />
         <span id="date-label">-</span>
@@ -111,13 +117,13 @@
       <div style="overflow:auto; max-height: 420px;">
         <table id="rank-table">
           <thead>
-            <tr><th>#</th><th>行业</th><th>均占</th><th>方向</th><th>位置</th><th>交叉</th><th>仓位%</th><th>短线</th><th>中线</th><th>长线</th><th>股票数</th></tr>
+            <tr><th>#</th><th>行业</th><th>均占</th><th>方向</th><th>位置</th><th>交叉</th><th>5日变动</th><th>排名变化</th><th>仓位%</th><th>短线</th><th>中线</th><th>长线</th><th>股票数</th></tr>
           </thead>
-          <tbody><tr><td colspan="11" class="loading">加载中...</td></tr></tbody>
+          <tbody><tr><td colspan="13" class="loading">加载中...</td></tr></tbody>
         </table>
       </div>
     </div>
   </div>
-  <script src="/static/breadth.js?v=20260901-4"></script>
+  <script src="/static/breadth.js?v=20260901-5"></script>
 </body>
 </html>
