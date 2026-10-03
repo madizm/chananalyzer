@@ -24,6 +24,7 @@
     .view-tabs { display: flex; border: 1px solid #334155; border-radius: 9px; overflow: hidden; }
     .view-tabs button { border: none; border-radius: 0; }
     .view-tabs button.active { background: #155e75; color: #a5f3fc; }
+    .metric-tabs button.active { background: #7c2d12; color: #fdba74; }
     #play-btn.playing { border-color: rgba(239,68,68,.55); color: #fca5a5; }
     #date-slider { flex: 1; min-width: 180px; accent-color: #22d3ee; }
     #date-label { min-width: 96px; font-size: 14px; font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }
@@ -33,20 +34,27 @@
     .hint { padding: 0 20px 14px; color: #64748b; font-size: 12px; }
     .hint b { color: #94a3b8; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th { padding: 10px 14px; background: #101c2e; color: #64748b; font-size: 11px; font-weight: 600; text-align: right; }
+    th { padding: 10px 14px; background: #101c2e; color: #64748b; font-size: 11px; font-weight: 600; text-align: right; white-space: nowrap; }
     th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
-    td { padding: 8px 14px; border-top: 1px solid rgba(148,163,184,.09); font-variant-numeric: tabular-nums; text-align: right; }
+    td { padding: 8px 14px; border-top: 1px solid rgba(148,163,184,.09); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
     tbody tr { cursor: pointer; }
     tbody tr:hover { background: rgba(30,41,59,.58); }
     tbody tr.hl { background: rgba(21,94,117,.25); }
     .up { color: #f87171; }
     .down { color: #4ade80; }
+    .muted { color: #64748b; }
     .zone { display: inline-block; min-width: 44px; padding: 2px 8px; border-radius: 999px; font-size: 11px; text-align: center; }
     .zone-hot { color: #fca5a5; background: rgba(220,38,38,.18); }
     .zone-up { color: #fdba74; background: rgba(234,88,12,.16); }
     .zone-mid { color: #fde68a; background: rgba(217,119,6,.14); }
     .zone-cold { color: #86efac; background: rgba(22,163,74,.16); }
     .zone-ice { color: #67e8f9; background: rgba(8,145,178,.18); }
+    .vp { display: inline-block; min-width: 58px; padding: 2px 8px; border-radius: 999px; font-size: 11px; text-align: center; }
+    .vp-resonance { color: #fca5a5; background: rgba(220,38,38,.20); }
+    .vp-topdiv { color: #fdba74; background: rgba(234,88,12,.18); }
+    .vp-bottomvol { color: #67e8f9; background: rgba(8,145,178,.22); }
+    .vp-volfall { color: #fde68a; background: rgba(217,119,6,.16); }
+    .vp-shrink { color: #94a3b8; background: rgba(100,116,139,.16); }
     .loading { padding: 60px 0; text-align: center; color: #64748b; }
     .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; }
   </style>
@@ -61,11 +69,17 @@
         <a href="/signals">信号</a>
         <a href="/sequence">序列</a>
         <a class="active" href="/breadth">行业轮动</a>
+        <a href="/rps">三线红</a>
       </nav>
     </div>
 
     <div class="panel">
       <div class="controls">
+        <div class="view-tabs metric-tabs">
+          <button id="metric-price" class="active">价格宽度</button>
+          <button id="metric-volume">量能宽度</button>
+          <button id="metric-share">成交占比</button>
+        </div>
         <div class="view-tabs">
           <button id="view-lines" class="active">折线图</button>
           <button id="view-heatmap">热力图</button>
@@ -75,12 +89,14 @@
           <option value="etf">ETF行业雷达(37)</option>
           <option value="industry">东财行业(111)</option>
         </select>
-        <label>线型</label>
-        <select id="line-sel">
-          <option value="short">短线均占(N=5)</option>
-          <option value="mid">中线均占(N=13)</option>
-          <option value="long">长线均占(N=55)</option>
-        </select>
+        <span id="line-wrap">
+          <label>线型</label>
+          <select id="line-sel">
+            <option value="short">短线(N=5)</option>
+            <option value="mid">中线(N=13)</option>
+            <option value="long">长线(N=55)</option>
+          </select>
+        </span>
         <label>显示</label>
         <select id="topn-sel">
           <option value="10">Top 10</option>
@@ -110,20 +126,19 @@
         <div id="hover-tip"></div>
       </div>
       <div class="hint">
-        实线=均占向上，虚线=向下；悬停或点击右侧标签 / 表格行可聚焦单个行业。<b>位置</b>（冰买热卖）与<b>方向</b>代表胜率；某行业线快速<b>上穿多个行业</b>时为该周期领头行业，代表赔率。
+        <b>价格宽度</b>=板块内站上均线占比；<b>量能宽度</b>=板块内放量占比（amount≥MA）；<b>成交占比</b>=行业成交额/全市场（画超配倍数=占比/近60日均值，&gt;1.5 超配，&lt;0.67 低配）。
+        实线=向上，虚线=向下；悬停或点击右侧标签 / 表格行可聚焦单个行业。<b>位置</b>（冰买热卖）与<b>方向</b>代表胜率；快速<b>上穿多个行业</b>=领头行业（赔率，🚀）。
         <b style="color:#f87171">▲金叉</b> / <b style="color:#4ade80">▼死叉</b>（大标=涉及长线；中位噪声默认隐藏，聚焦行业后显示）；<b style="color:#ef4444">★主升确认</b> / <b style="color:#22c55e">★主跌确认</b>（双交叉+长线转向）。
-        热力图视图更适合观察整体轮动节奏。
+        <b>量价状态</b>：<span class="vp vp-resonance">量价共振</span>价升量升 · <span class="vp vp-topdiv">顶背离</span>价升量缩 · <span class="vp vp-bottomvol">底部放量</span>冰点放量（反转候选） · <span class="vp vp-volfall">放量回落</span> · <span class="vp vp-shrink">量缩价弱</span>。
       </div>
       <div style="overflow:auto; max-height: 420px;">
         <table id="rank-table">
-          <thead>
-            <tr><th>#</th><th>行业</th><th>均占</th><th>方向</th><th>位置</th><th>交叉</th><th>5日变动</th><th>排名变化</th><th>仓位%</th><th>短线</th><th>中线</th><th>长线</th><th>股票数</th></tr>
-          </thead>
-          <tbody><tr><td colspan="13" class="loading">加载中...</td></tr></tbody>
+          <thead><tr id="rank-head"></tr></thead>
+          <tbody><tr><td colspan="14" class="loading">加载中...</td></tr>
         </table>
       </div>
     </div>
   </div>
-  <script src="/static/breadth.js?v=20260901-5"></script>
+  <script src="/static/breadth.js?v=20260903-2"></script>
 </body>
 </html>

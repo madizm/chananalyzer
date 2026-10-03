@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from .breadth_payload import build_breadth_payload
+from .breadth_payload import METRICS, build_amount_share_payload, build_breadth_payload
+from .rps_payload import build_rps_pool_payload
 from .chart_payload import build_chart_request, build_payload, payload_cache
 from .index_payload import build_index_dashboard
 from .sequence_payload import build_sequence_dashboard, list_sequence_runs
@@ -17,6 +19,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 CHARTING_LIBRARY_DIR = ROOT_DIR / "charting_library" / "charting_library"
 
 app = FastAPI(title="ChanAnalyzer Online Chart", version="0.1.0")
+app.add_middleware(GZipMiddleware, minimum_size=100_000)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 if CHARTING_LIBRARY_DIR.exists():
@@ -26,6 +29,12 @@ if CHARTING_LIBRARY_DIR.exists():
 @app.get("/", include_in_schema=False)
 def root():
     return RedirectResponse(url="/chart")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    from fastapi import Response
+    return Response(status_code=204)
 
 
 @app.get("/chart", include_in_schema=False)
@@ -58,13 +67,42 @@ def breadth_page():
     return FileResponse(STATIC_DIR / "breadth.html")
 
 
+@app.get("/rps", include_in_schema=False)
+def rps_page():
+    return FileResponse(STATIC_DIR / "rps.html")
+
+
+@app.get("/api/rps/pool")
+def rps_pool(
+    date: str | None = Query(None, description="交易日 YYYY-MM-DD；不传则取最新"),
+):
+    try:
+        return build_rps_pool_payload(date)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取三线红股票池失败: {exc}") from exc
+
+
 @app.get("/api/breadth/rotation")
 def breadth_rotation(
+    source: str = Query("etf", description="板块口径：etf / industry"),
+    metric: str = Query("price", description="指标口径：price=价格宽度 / volume=量能宽度"),
+):
+    if source not in ("etf", "industry"):
+        raise HTTPException(status_code=400, detail="source 仅支持 etf / industry")
+    if metric not in METRICS:
+        raise HTTPException(status_code=400, detail="metric 仅支持 price / volume")
+    return build_breadth_payload(source, metric)
+
+
+@app.get("/api/breadth/amount-share")
+def breadth_amount_share(
     source: str = Query("etf", description="板块口径：etf / industry"),
 ):
     if source not in ("etf", "industry"):
         raise HTTPException(status_code=400, detail="source 仅支持 etf / industry")
-    return build_breadth_payload(source)
+    payload = build_amount_share_payload(source)
+    payload.pop("_kline_max_date", None)  # 内部缓存键，不下发
+    return payload
 
 
 @app.get("/api/chart/payload")

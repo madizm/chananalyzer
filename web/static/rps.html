@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>三线红 · 个股 RPS 股票池</title>
+  <style>
+    :root { font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif; color: #e2e8f0; background: #07111f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(circle at 15% 0%, #17345b 0, transparent 33%), radial-gradient(circle at 85% 5%, #164e63 0, transparent 28%), #07111f; }
+    a { color: inherit; }
+    .shell { width: min(1600px, calc(100% - 32px)); margin: 0 auto; padding: 24px 0 48px; }
+    .nav { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+    .brand { font-size: 13px; letter-spacing: .18em; color: #67e8f9; text-transform: uppercase; }
+    .nav-links { display: flex; gap: 18px; font-size: 13px; color: #94a3b8; }
+    .nav-links a { text-decoration: none; }
+    .nav-links a.active { color: #67e8f9; }
+    .panel { border: 1px solid rgba(148,163,184,.18); background: rgba(15,23,42,.72); backdrop-filter: blur(16px); border-radius: 20px; overflow: hidden; box-shadow: 0 24px 80px rgba(0,0,0,.2); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid rgba(148,163,184,.14); }
+    .controls label { font-size: 12px; color: #64748b; }
+    select, button, input { height: 36px; border: 1px solid #334155; border-radius: 9px; padding: 0 12px; outline: none; background: #0b1627; color: #e2e8f0; font-size: 13px; }
+    input[type="number"] { width: 64px; padding: 0 8px; }
+    input[type="checkbox"] { width: 16px; height: 16px; accent-color: #22d3ee; vertical-align: middle; margin-right: 4px; }
+    button { cursor: pointer; }
+    button:hover { border-color: #155e75; color: #67e8f9; }
+    .th-group { display: flex; align-items: center; gap: 6px; padding: 0 10px; height: 36px; border: 1px solid #334155; border-radius: 9px; background: #0b1627; font-size: 13px; }
+    .th-group .dim { color: #64748b; }
+    .stats { display: flex; flex-wrap: wrap; gap: 18px; padding: 12px 20px; font-size: 13px; color: #94a3b8; border-bottom: 1px solid rgba(148,163,184,.14); }
+    .stats b { color: #f8fafc; font-variant-numeric: tabular-nums; }
+    .stats .res { color: #67e8f9; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th { padding: 10px 12px; background: #101c2e; color: #64748b; font-size: 11px; font-weight: 600; text-align: right; white-space: nowrap; cursor: pointer; user-select: none; }
+    th:hover { color: #67e8f9; }
+    th.sorted { color: #67e8f9; }
+    th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3), th:nth-child(4), td:nth-child(4), th:last-child, td:last-child { text-align: left; }
+    td { padding: 7px 12px; border-top: 1px solid rgba(148,163,184,.09); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: rgba(30,41,59,.58); }
+    .rps-pass { color: #f87171; font-weight: 700; }
+    .muted { color: #64748b; }
+    .st-tag { color: #fbbf24; font-size: 10px; margin-left: 4px; }
+    .vp { display: inline-block; min-width: 58px; padding: 2px 8px; border-radius: 999px; font-size: 11px; text-align: center; }
+    .vp-resonance { color: #fca5a5; background: rgba(220,38,38,.20); }
+    .vp-topdiv { color: #fdba74; background: rgba(234,88,12,.18); }
+    .vp-bottomvol { color: #67e8f9; background: rgba(8,145,178,.22); }
+    .vp-volfall { color: #fde68a; background: rgba(217,119,6,.16); }
+    .vp-shrink { color: #94a3b8; background: rgba(100,116,139,.16); }
+    .loading { padding: 60px 0; text-align: center; color: #64748b; }
+    .hint { padding: 12px 20px 16px; color: #64748b; font-size: 12px; border-top: 1px solid rgba(148,163,184,.14); }
+    .hint b { color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="nav">
+      <span class="brand">ChanAnalyzer · 三线红</span>
+      <nav class="nav-links">
+        <a href="/chart">K线图</a>
+        <a href="/indices">指数看板</a>
+        <a href="/signals">信号</a>
+        <a href="/sequence">序列</a>
+        <a href="/breadth">行业轮动</a>
+        <a class="active" href="/rps">三线红</a>
+      </nav>
+    </div>
+
+    <div class="panel">
+      <div class="controls">
+        <label>日期</label>
+        <select id="date-sel"></select>
+        <div class="th-group" title="三线红判定参数，浏览器端实时重算">
+          <span class="dim">RPS&gt;</span><input id="th-rps" type="number" value="85" min="0" max="100" step="1" />
+          <span class="dim">短期≥</span><input id="th-short" type="number" value="2" min="1" max="3" step="1" />
+          <span class="dim">回撤&lt;</span><input id="th-dd" type="number" value="15" min="0" max="100" step="1" /><span class="dim">%</span>
+        </div>
+        <label><input id="f-st" type="checkbox" checked />排除ST</label>
+        <label><input id="f-res" type="checkbox" />只看共振</label>
+        <label>行业</label>
+        <select id="f-ind"><option value="">全部</option></select>
+        <input id="f-q" type="text" placeholder="代码/名称" style="width:110px" />
+        <button id="btn-reset">重置参数</button>
+      </div>
+      <div class="stats" id="stats">加载中...</div>
+      <div style="overflow:auto; max-height: 640px;">
+        <table id="pool-table">
+          <thead><tr id="pool-head"></tr></thead>
+          <tbody><tr><td colspan="12" class="loading">加载中...</td></tr>
+        </table>
+      </div>
+      <div class="hint">
+        <b>三线红</b>（陶博士 RPS 体系）：长期 RPS120|RPS250 &gt; 85 至少一个 + 短期 RPS50/20/5 至少 2 个 &gt; 85 + 距 250 日新高回撤 &lt; 15%。
+        RPS = 个股 N 日涨幅在全市场的百分位（&gt;85 = 前 15%）。<b>红色加粗</b>的 RPS 单元格 = 当前阈值达标。
+        <b>三体系共振</b> = 三线红 ∩ 行业量价状态为<span class="vp vp-resonance">量价共振</span>或<span class="vp vp-bottomvol">底部放量</span>（东财行业或任一 ETF 雷达板块）。
+        点击行打开该股票 K 线图。
+      </div>
+    </div>
+  </div>
+  <script src="/static/rps.js?v=20260928-1"></script>
+</body>
+</html>

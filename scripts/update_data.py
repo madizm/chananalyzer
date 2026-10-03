@@ -716,7 +716,12 @@ def main():
     parser.add_argument(
         "--with-breadth",
         action="store_true",
-        help="更新完成后重算行业均占（ETF+东财行业两种口径）并写入 industry_breadth_daily 表",
+        help="更新完成后重算行业均占（ETF+东财行业 × 价格/量能两种指标）并写入 industry_breadth_daily 表",
+    )
+    parser.add_argument(
+        "--with-rps",
+        action="store_true",
+        help="更新完成后计算最新交易日全市场个股 RPS/三线红并写入 stock_rps_daily 表",
     )
 
     args = parser.parse_args()
@@ -791,9 +796,27 @@ def main():
         ib = IndustryBreadth()
         for source in ("etf", "industry"):
             sectors = ib.load_sectors(source)
-            df = ib.calc(sectors)
-            n = ib.save_to_db(df, source)
-            logger.info(f"行业均占已重算入库: source={source}, {len(sectors)} 个板块, {n} 行")
+            for metric in ("price", "volume"):
+                df = ib.calc(sectors, metric=metric)
+                n = ib.save_to_db(df, source, metric=metric)
+                logger.info(
+                    f"行业均占已重算入库: source={source}, metric={metric}, "
+                    f"{len(sectors)} 个板块, {n} 行"
+                )
+
+    if args.with_rps and "DAY" in args.kl_types:
+        from ChanAnalyzer.rps import calc_rps_history, save_rps_to_db
+
+        ib = IndustryBreadth()
+        close = ib.load_field_matrix("close")
+        high = ib.load_field_matrix("high")
+        # 全历史计算（向量化，秒级），只写最新交易日（按日期幂等替换）
+        hist = calc_rps_history(close, high, begin=close.index[-1].strftime("%Y-%m-%d"))
+        n = save_rps_to_db(hist)
+        logger.info(
+            f"个股 RPS/三线红已入库: {close.index[-1].strftime('%Y-%m-%d')}, {n} 行, "
+            f"入选 {int(hist['selected'].sum())} 只"
+        )
 
 
 if __name__ == "__main__":

@@ -15,12 +15,16 @@
 数据来源：本地 chan.db 的 kline_data（DAY 周期）+ stock_info（东财行业），
 板块成分股默认使用 docs/行业均占/ETF成分股板块/*.EBK（通达信自定义板块导出）。
 
+量能宽度（metric="volume"）与价格宽度同构：把 flag 条件替换为 `amount >= MA(amount, N)`。
+成交额噪声大于收盘价，放量条件全部使用 MA 而非 EMA（与卢老师价格公式的 EMA 差异属有意为之）。
+
 使用示例：
     >>> from ChanAnalyzer.breadth import IndustryBreadth
     >>> ib = IndustryBreadth()
     >>> sectors = ib.load_sectors("etf")
-    >>> df = ib.calc(sectors)           # 长表: date, sector, jz5..jz55, short, mid, long, position...
-    >>> snap = ib.latest_snapshot(df)   # 最新交易日各行业快照（排行用）
+    >>> df = ib.calc(sectors)                      # 价格宽度长表: date, sector, jz5..jz55, short, mid, long, position...
+    >>> dfv = ib.calc(sectors, metric="volume")    # 量能宽度长表（结构相同）
+    >>> snap = ib.latest_snapshot(df)              # 最新交易日各行业快照（排行用）
 """
 
 from __future__ import annotations
@@ -108,7 +112,6 @@ class IndustryBreadth:
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH):
         self.db_path = str(db_path)
-        self._close_wide: Optional[pd.DataFrame] = None
 
     # ------------------------------------------------------------------
     # 板块定义
@@ -150,14 +153,15 @@ class IndustryBreadth:
     # ------------------------------------------------------------------
     # 行情加载
     # ------------------------------------------------------------------
-    def load_close_matrix(
+    def load_field_matrix(
         self,
+        field: str,
         codes: Optional[Iterable[str]] = None,
         begin: Optional[str] = None,
         end: Optional[str] = None,
     ) -> pd.DataFrame:
-        """加载收盘价宽表（index=交易日, columns=股票代码）"""
-        sql = "SELECT code, date, close FROM kline_data WHERE kl_type='DAY'"
+        """加载指定字段宽表（index=交易日, columns=股票代码）"""
+        sql = f"SELECT code, date, {field} FROM kline_data WHERE kl_type='DAY'"
         params: List[str] = []
         if codes is not None:
             codes = list(codes)
@@ -173,10 +177,52 @@ class IndustryBreadth:
         with sqlite3.connect(self.db_path) as conn:
             df = pd.read_sql(sql, conn, params=params)
         if df.empty:
-            raise ValueError("kline_data 中没有符合条件的日线数据")
+            raise ValueError(f"kline_data 中没有符合条件的日线数据(field={field})")
         df["date"] = pd.to_datetime(df["date"], format="mixed")
-        wide = df.pivot(index="date", columns="code", values="close").sort_index()
+        wide = df.pivot(index="date", columns="code", values=field).sort_index()
         return wide
+
+    def load_close_matrix(
+        self,
+        codes: Optional[Iterable[str]] = None,
+        begin: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """加载收盘价宽表（index=交易日, columns=股票代码）"""
+        return self.load_field_matrix("close", codes, begin, end)
+
+    def load_amount_matrix(
+        self,
+        codes: Optional[Iterable[str]] = None,
+        begin: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """加载成交额宽表（index=交易日, columns=股票代码），单位万元；停牌日无记录 -> NaN"""
+        return self.load_field_matrix("amount", codes, begin, end)
+
+    # ------------------------------------------------------------------
+    # 宽度基准 flag（个股级 0/1）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _price_flags(mat: pd.DataFrame) -> Dict[int, pd.DataFrame]:
+        """价格宽度基准: close >= EMA(close, N)；N=55 用 MA55（与通达信公式一致）"""
+        valid = mat.notna()
+        flags = {p: (mat >= _ema(mat, p)).where(valid) for p in EMA_PERIODS}
+        flags[MA_PERIOD] = (mat >= mat.rolling(MA_PERIOD, min_periods=MA_PERIOD).mean()).where(valid)
+        return flags
+
+    @staticmethod
+    def _volume_flags(mat: pd.DataFrame) -> Dict[int, pd.DataFrame]:
+        """量能宽度基准: amount >= MA(amount, N)
+        成交额噪声大于收盘价，全部周期用 MA 而非 EMA（有意为之，见设计文档）。
+        前 p-1 个交易日 MA 未成形，flag 记 False —— 该 warmup 区间由下游统一切除。
+        """
+        valid = mat.notna()
+        flags = {
+            p: (mat >= mat.rolling(p, min_periods=p).mean()).where(valid)
+            for p in (*EMA_PERIODS, MA_PERIOD)
+        }
+        return flags
 
     # ------------------------------------------------------------------
     # 核心计算
@@ -186,8 +232,12 @@ class IndustryBreadth:
         sectors: Dict[str, List[str]],
         begin: Optional[str] = None,
         end: Optional[str] = None,
+        metric: str = "price",
     ) -> pd.DataFrame:
         """计算所有板块的三线均占，返回长表
+
+        metric="price"  : 价格宽度（close vs EMA/MA55）
+        metric="volume" : 量能宽度（amount vs MA，板块内放量股票占比）
 
         返回列：
             date, sector, stock_cnt,
@@ -196,22 +246,22 @@ class IndustryBreadth:
             short_up, mid_up, long_up     （三线方向）
             position                      （板块仓位 0~100）
         """
+        if metric not in ("price", "volume"):
+            raise ValueError(f"未知 metric: {metric}，可选 price / volume")
         all_codes = sorted({c for codes in sectors.values() for c in codes})
-        close = self.load_close_matrix(all_codes, begin, end)
-
-        valid = close.notna()
-        ema_flags: Dict[int, pd.DataFrame] = {}
-        for p in EMA_PERIODS:
-            ema_flags[p] = (close >= _ema(close, p)).where(valid)
-        ma55_flag = (close >= close.rolling(MA_PERIOD, min_periods=MA_PERIOD).mean()).where(valid)
+        if metric == "price":
+            mat = self.load_close_matrix(all_codes, begin, end)
+            flags = self._price_flags(mat)
+        else:
+            mat = self.load_amount_matrix(all_codes, begin, end)
+            flags = self._volume_flags(mat)
 
         frames: List[pd.DataFrame] = []
         for name, codes in sectors.items():
-            cols = [c for c in codes if c in close.columns]
+            cols = [c for c in codes if c in mat.columns]
             if len(cols) < 3:
                 continue
-            jz = {p: ema_flags[p][cols].mean(axis=1, skipna=True) * 100 for p in EMA_PERIODS}
-            jz[MA_PERIOD] = ma55_flag[cols].mean(axis=1, skipna=True) * 100
+            jz = {p: flags[p][cols].mean(axis=1, skipna=True) * 100 for p in (*EMA_PERIODS, MA_PERIOD)}
 
             long_line = _ema(_ema(jz[MA_PERIOD], LONG_SMOOTH), LONG_SMOOTH)
 
@@ -225,7 +275,7 @@ class IndustryBreadth:
 
             frame = pd.DataFrame(
                 {
-                    "date": close.index,
+                    "date": mat.index,
                     "sector": name,
                     "stock_cnt": len(cols),
                     "jz5": jz[5].to_numpy(),
@@ -273,8 +323,8 @@ class IndustryBreadth:
     # ------------------------------------------------------------------
     # 入库
     # ------------------------------------------------------------------
-    def save_to_db(self, df: pd.DataFrame, source: str) -> int:
-        """把 calc() 结果写入 industry_breadth_daily 表（按 source 全量替换，幂等）
+    def save_to_db(self, df: pd.DataFrame, source: str, metric: str = "price") -> int:
+        """把 calc() 结果写入 industry_breadth_daily 表（按 source+metric 全量替换，幂等）
         calc() 每次都是全历史重算，直接删旧插新即可，返回写入行数。
         """
         from ChanAnalyzer.database import IndustryBreadthDaily, SessionLocal, init_db
@@ -284,6 +334,7 @@ class IndustryBreadth:
                 "date": r.date.strftime("%Y-%m-%d"),
                 "source": source,
                 "sector": r.sector,
+                "metric": metric,
                 "stock_cnt": int(r.stock_cnt),
                 "jz5": _f(r.jz5),
                 "jz13": _f(r.jz13),
@@ -302,11 +353,101 @@ class IndustryBreadth:
         ]
         with SessionLocal() as db:
             db.query(IndustryBreadthDaily).filter(
-                IndustryBreadthDaily.source == source
+                IndustryBreadthDaily.source == source,
+                IndustryBreadthDaily.metric == metric,
             ).delete(synchronize_session=False)
             db.bulk_insert_mappings(IndustryBreadthDaily, rows)
             db.commit()
         return len(rows)
+
+    # ------------------------------------------------------------------
+    # 成交占比（行业成交额 / 全市场成交额）
+    # ------------------------------------------------------------------
+    def calc_amount_share(self, sectors: Dict[str, List[str]]) -> pd.DataFrame:
+        """成交占比轮动：行业成交额占全市场比例的时间序列（现算，不入库）
+
+        返回长表：
+            date, sector, amount_sum（行业成交额合计，万元）,
+            share（占比 %）, share_ma5, share_ma20（占比短/中期均线）,
+            over_weight（share / 近 60 日均值，>1 超配 <1 低配）
+
+        注意：占比分母始终用全市场成交额，保证跨行业可比；
+        各行业占比量级悬殊，只比较变化、不比较绝对值（用 over_weight）。
+        """
+        amt_all = self.load_amount_matrix()
+        total = amt_all.sum(axis=1, skipna=True)
+
+        frames: List[pd.DataFrame] = []
+        for name, codes in sectors.items():
+            cols = [c for c in codes if c in amt_all.columns]
+            if len(cols) < 3:
+                continue
+            sec_sum = amt_all[cols].sum(axis=1, skipna=True)
+            share = sec_sum / total.where(total > 0) * 100
+            frame = pd.DataFrame(
+                {
+                    "date": amt_all.index,
+                    "sector": name,
+                    "stock_cnt": len(cols),
+                    "amount_sum": sec_sum.to_numpy(),
+                    "share": share.to_numpy(),
+                    "share_ma5": share.rolling(5, min_periods=1).mean().to_numpy(),
+                    "share_ma20": share.rolling(20, min_periods=1).mean().to_numpy(),
+                    "over_weight": (share / share.rolling(60, min_periods=20).mean()).to_numpy(),
+                }
+            )
+            frames.append(frame)
+        if not frames:
+            raise ValueError("没有足够的板块成分股数据可计算成交占比")
+        return pd.concat(frames, ignore_index=True)
+
+    # ------------------------------------------------------------------
+    # 量价状态（价格宽度 × 量能宽度四象限）
+    # ------------------------------------------------------------------
+    def sector_vp_states(self, source: str = "industry", upto_date: Optional[str] = None) -> pd.DataFrame:
+        """从 industry_breadth_daily 读最近两个交易日，输出各行业量价四象限状态
+
+        返回: sector, price_short, price_up, volume_short, volume_up, vp_state, state_date
+        表内无该口径数据时返回空 DataFrame。
+        """
+        with sqlite3.connect(self.db_path) as conn:
+            if upto_date:
+                rows = conn.execute(
+                    "SELECT DISTINCT date FROM industry_breadth_daily "
+                    "WHERE source=? AND date<=? ORDER BY date DESC LIMIT 2",
+                    (source, upto_date),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT date FROM industry_breadth_daily "
+                    "WHERE source=? ORDER BY date DESC LIMIT 2",
+                    (source,),
+                ).fetchall()
+            dates = [r[0] for r in rows]
+            if not dates:
+                return pd.DataFrame()
+            placeholders = ",".join("?" * len(dates))
+            df = pd.read_sql(
+                f"SELECT date, sector, metric, short FROM industry_breadth_daily "
+                f"WHERE source=? AND date IN ({placeholders})",
+                conn,
+                params=[source, *dates],
+            )
+        latest, prev = max(dates), min(dates)
+        cur = df[df["date"] == latest]
+        prv = df[df["date"] == prev].set_index(["sector", "metric"])["short"]
+
+        def _snapshot(metric: str) -> pd.DataFrame:
+            sub = cur[cur["metric"] == metric][["sector", "short"]].copy()
+            sub["short_up"] = [
+                s > prv.get((sec, metric), np.nan)
+                for s, sec in zip(sub["short"], sub["sector"])
+            ]
+            return sub
+
+        vp = calc_volume_price_divergence(_snapshot("price"), _snapshot("volume"))
+        vp["state_date"] = latest
+        return vp
 
     # ------------------------------------------------------------------
     # 快照与排行
@@ -439,6 +580,60 @@ def detect_double_crosses(
                 }
             )
     return pd.DataFrame(events)
+
+
+# ----------------------------------------------------------------------
+# 量价四象限（设计文档 3.3 节：价格宽度 × 量能宽度的组合信号）
+# ----------------------------------------------------------------------
+VP_RESONANCE = "量价共振"        # 价↑量↑：健康主升，重仓候选
+VP_TOP_DIVERGENCE = "顶背离"     # 价↑量↓：上涨缺量，高位警惕回落
+VP_BOTTOM_VOLUME = "底部放量"    # 价↓(低位)量↑：反转候选，赔率最佳
+VP_SHRINK = "量缩价弱"           # 价↓量↓：无人问津，空仓等待
+VP_VOL_FALL = "放量回落"         # 价↓(非低位)量↑：非低位的放量下跌，出货嫌疑
+
+
+def calc_volume_price_divergence(
+    snap_price: pd.DataFrame,
+    snap_volume: pd.DataFrame,
+    low_zone: float = CROSS_LOW_ZONE,
+) -> pd.DataFrame:
+    """合并价格/量能两套快照，输出量价四象限标签
+
+    判定基于两套快照的短线方向 short_up（价格低位阈值 low_zone=35，与交叉信号分区一致）：
+        价↑量↑ -> 量价共振；价↑量↓ -> 顶背离；
+        价↓量↑ -> 底部放量（价格短线 < low_zone）/ 放量回落（非低位）；
+        价↓量↓ -> 量缩价弱
+
+    参数为 latest_snapshot() 的输出（价格/量能各一份），
+    返回按 sector 对齐的 DataFrame：
+        sector, price_short, price_up, volume_short, volume_up, vp_state
+    """
+    p = snap_price.set_index("sector")
+    v = snap_volume.set_index("sector")
+    rows = []
+    for sector in p.index.intersection(v.index):
+        ps, vs = p.loc[sector], v.loc[sector]
+        price_up, vol_up = bool(ps["short_up"]), bool(vs["short_up"])
+        price_val = float(ps["short"])
+        if price_up and vol_up:
+            state = VP_RESONANCE
+        elif price_up:
+            state = VP_TOP_DIVERGENCE
+        elif vol_up:
+            state = VP_BOTTOM_VOLUME if price_val < low_zone else VP_VOL_FALL
+        else:
+            state = VP_SHRINK
+        rows.append(
+            {
+                "sector": sector,
+                "price_short": price_val,
+                "price_up": price_up,
+                "volume_short": float(vs["short"]),
+                "volume_up": vol_up,
+                "vp_state": state,
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def _f(v) -> Optional[float]:

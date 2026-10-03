@@ -9,7 +9,7 @@ set LOG_FILE=logs\daily_1830_task.log
 echo ================================================== >> "%LOG_FILE%"
 echo [%date% %time%] Start daily update and BSP scan >> "%LOG_FILE%"
 
-python .\scripts\update_data.py --all --kl-types DAY 30M 15M --data-source tdx --with-breadth >> "%LOG_FILE%" 2>&1
+python .\scripts\update_data.py --all --kl-types DAY 30M 15M --data-source tdx --with-breadth --with-rps >> "%LOG_FILE%" 2>&1
 if errorlevel 1 (
     echo [%date% %time%] update_data.py failed, exit code %errorlevel% >> "%LOG_FILE%"
     exit /b %errorlevel%

@@ -21,8 +21,7 @@ from sqlalchemy import (
     ForeignKey,
     UniqueConstraint,
 )
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from contextlib import contextmanager
 
 from Common.CEnum import KL_TYPE, DATA_FIELD
@@ -84,6 +83,53 @@ def init_db():
                 if "duplicate column name" not in str(exc).lower():
                     raise
         conn.commit()
+
+        # industry_breadth_daily 旧表（无 metric 列）重建迁移，幂等：
+        # 唯一键 (date,source,sector) 无法用 ALTER 升级为 (date,source,sector,metric)，
+        # 走 rename -> 按新模型建表 -> 存量回填 metric='price' -> drop 的标准流程，
+        # 并兼容上次迁移中断的残留状态（_old 表还在 / 只剩 _old 表）。
+        # 注：IndustryBreadthDaily 在本文件下方定义，init_db() 运行时名称已就绪。
+        cursor.execute("PRAGMA table_info(industry_breadth_daily)")
+        ib_cols = [row[1] for row in cursor.fetchall()]
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='industry_breadth_daily_old'"
+        )
+        has_old = cursor.fetchone() is not None
+        if not ib_cols and has_old:
+            # 只剩 _old 表（rename 后建表失败的中断态）：改回原名走正常迁移
+            cursor.execute(
+                "ALTER TABLE industry_breadth_daily_old RENAME TO industry_breadth_daily"
+            )
+            conn.commit()
+            cursor.execute("PRAGMA table_info(industry_breadth_daily)")
+            ib_cols = [row[1] for row in cursor.fetchall()]
+            has_old = False
+        if ib_cols and "metric" not in ib_cols:
+            cursor.execute(
+                "ALTER TABLE industry_breadth_daily RENAME TO industry_breadth_daily_old"
+            )
+            # rename 后旧表上的显式索引仍占用原名，先丢弃再按新模型建表
+            cursor.execute("DROP INDEX IF EXISTS idx_breadth_source_date")
+            conn.commit()  # 提交 rename 释放写锁，下方 engine 用新连接建新表
+            IndustryBreadthDaily.__table__.create(bind=engine)
+            has_old = True
+        if has_old:
+            # 存量回填 metric='price'（INSERT OR REPLACE 保证中断重跑幂等）
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO industry_breadth_daily (
+                    id, date, source, sector, metric, stock_cnt,
+                    jz5, jz13, jz21, jz34, jz55, short, mid, long,
+                    short_up, mid_up, long_up, position, created_at
+                )
+                SELECT id, date, source, sector, 'price', stock_cnt,
+                       jz5, jz13, jz21, jz34, jz55, short, mid, long,
+                       short_up, mid_up, long_up, position, created_at
+                FROM industry_breadth_daily_old
+                """
+            )
+            cursor.execute("DROP TABLE industry_breadth_daily_old")
+            conn.commit()
     finally:
         conn.close()
 
@@ -307,6 +353,7 @@ class IndustryBreadthDaily(Base):
     由 scripts/scan_industry_breadth.py --save-db 或 update_data.py --with-breadth 写入。
     复刻通达信「行业均占」公式：jz* 为原始均占(0~100)，short/mid/long 为三线（短/中线经放大），
     position 为板块仓位(0~100)。
+    metric 区分指标口径: price=价格宽度（close vs EMA/MA55），volume=量能宽度（amount vs MA）。
     """
 
     __tablename__ = "industry_breadth_daily"
@@ -316,6 +363,7 @@ class IndustryBreadthDaily(Base):
     date = Column(String(10), nullable=False)  # 交易日 YYYY-MM-DD
     source = Column(String(20), nullable=False)  # 板块口径: etf / industry
     sector = Column(String(50), nullable=False)  # 板块名称
+    metric = Column(String(10), nullable=False, default="price", server_default="price")  # price / volume
     stock_cnt = Column(Integer, nullable=False, default=0)  # 成分股数量
 
     # 原始均占：板块内站上对应均线的股票比例(0~100)
@@ -341,6 +389,43 @@ class IndustryBreadthDaily(Base):
     created_at = Column(DateTime, default=datetime.now, nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("date", "source", "sector", name="uix_breadth_date_source_sector"),
+        UniqueConstraint("date", "source", "sector", "metric", name="uix_breadth_date_source_sector"),
         Index("idx_breadth_source_date", "source", "date"),
+    )
+
+class StockRpsDaily(Base):
+    """个股 RPS（相对强度）日线指标 + 三线红标准判定
+
+    由 scripts/scan_rps.py --save-db 或 update_data.py --with-rps 写入。
+    存全市场原始 RPS 值（不只入选股），页面/查询可据此按任意阈值重算选股。
+    long_ok/short_cnt/selected 为标准参数（85/≥2/0.85）下的判定结果快照。
+    """
+
+    __tablename__ = "stock_rps_daily"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    date = Column(String(10), nullable=False)  # 交易日 YYYY-MM-DD
+    code = Column(String(10), nullable=False)  # 股票代码
+
+    # RPS 百分位（0~100，None=该周期历史不足或当日停牌）
+    rps5 = Column(Float, nullable=True)
+    rps20 = Column(Float, nullable=True)
+    rps50 = Column(Float, nullable=True)
+    rps120 = Column(Float, nullable=True)
+    rps250 = Column(Float, nullable=True)
+
+    near_high = Column(Float, nullable=True)  # close/HHV(250)，None=历史不足或当日无收盘
+
+    # 标准参数（RPS>85、短期≥2个、near_high>0.85）下的判定
+    long_ok = Column(Integer, nullable=False, default=0)
+    short_cnt = Column(Integer, nullable=False, default=0)
+    selected = Column(Integer, nullable=False, default=0)
+
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("date", "code", name="uix_rps_date_code"),
+        Index("idx_rps_date_selected", "date", "selected"),
+        Index("idx_rps_code_date", "code", "date"),
     )

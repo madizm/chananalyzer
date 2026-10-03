@@ -1,7 +1,11 @@
-/* 行业均占 · 轮动回放页
- * 数据: GET /api/breadth/rotation?source=etf|industry
+/* 行业轮动回放页：价格宽度 / 量能宽度 / 成交占比
+ * 数据:
+ *   GET /api/breadth/rotation?source=etf|industry&metric=price|volume
+ *   GET /api/breadth/amount-share?source=etf|industry   （成交占比，现算）
  * 视图: 折线图(TopN + 悬停聚焦) / 热力图(行业×日期)
- * 交互: 线型切换 / 窗口切换 / 日期滑块 / 自动回放 / 悬停高亮 / 点击锁定
+ * 指标: 价格宽度（站上均线占比）/ 量能宽度（放量占比）/ 成交占比（画超配倍数）
+ * 排行表「量价状态」: 价格短线 × 量能短线方向组合（共振/顶背离/底部放量/放量回落/量缩）
+ * 交互: 指标切换 / 线型切换 / 窗口切换 / 日期滑块 / 自动回放 / 悬停高亮 / 点击锁定
  */
 (function () {
   "use strict";
@@ -13,14 +17,30 @@
     "#32cd32", "#ba55d3", "#cd5c5c", "#00fa9a", "#eedd82", "#6a5acd", "#ff69b4", "#8fbc8f",
     "#b8860b", "#5f9ea0", "#d2691e", "#6495ed", "#dc143c", "#00ced1", "#bdb76b", "#7fff00",
   ];
-  var REF_LINES = [
+  var REF_LINES_BREADTH = [
     { y: 75, label: "过热", color: "#ef4444" },
     { y: 50, label: "中枢", color: "#b89b00" },
     { y: 25, label: "冰点", color: "#22c55e" },
     { y: 10, label: "极冰", color: "#6b8e23" },
   ];
-  var LINE_NAME = { short: "短线均占", mid: "中线均占", long: "长线均占" };
+  var REF_LINES_SHARE = [
+    { y: 1.5, label: "超配", color: "#ef4444" },
+    { y: 1.0, label: "中性", color: "#b89b00" },
+    { y: 0.67, label: "低配", color: "#22c55e" },
+  ];
+  var LINE_NAME = {
+    price: { short: "短线均占(N=5)", mid: "中线均占(N=13)", long: "长线均占(N=55)" },
+    volume: { short: "短线量宽(N=5)", mid: "中线量宽(N=13)", long: "长线量宽(N=55)" },
+  };
+  var METRIC_TITLE = { price: "价格宽度", volume: "量能宽度", share: "成交占比" };
   var PAIR_LABEL = { "short-mid": "短中", "short-long": "短长", "mid-long": "中长" };
+  var VP_LABEL = {
+    resonance: { t: "量价共振", c: "vp-resonance" },
+    topdiv: { t: "顶背离", c: "vp-topdiv" },
+    bottomvol: { t: "底部放量", c: "vp-bottomvol" },
+    volfall: { t: "放量回落", c: "vp-volfall" },
+    shrink: { t: "量缩价弱", c: "vp-shrink" },
+  };
   var LABEL_GAP = 20;
   var CROSS_LOOKBACK = 5;  // 表格「交叉」列的回看窗口（交易日）
   var SLOPE_WINDOW = 5;    // 斜率/排名变化窗口（交易日）
@@ -28,6 +48,7 @@
 
   var state = {
     source: "etf",
+    metric: "price",     // price | volume | share
     line: "short",
     window: 60,
     topN: 15,
@@ -36,11 +57,12 @@
     idx: 0,
     playing: false,
     timer: null,
-    data: null,
-    highlight: null,   // 悬停高亮的行业名
-    pinned: null,      // 点击锁定的行业名
-    labelHits: [],     // 折线图右端标签的命中区域 [{name,x0,y0,x1,y1}]
-    heatHits: null,    // 热力图网格信息
+    dm: { price: null, volume: null, share: null },  // 各指标数据集
+    loadSeq: 0,          // 加载序号，丢弃过期响应
+    highlight: null,     // 悬停高亮的行业名
+    pinned: null,        // 点击锁定的行业名
+    labelHits: [],       // 折线图右端标签的命中区域 [{name,x0,y0,x1,y1}]
+    heatHits: null,      // 热力图网格信息
   };
 
   var canvas = document.getElementById("chart");
@@ -48,6 +70,14 @@
   var slider = document.getElementById("date-slider");
   var dateLabel = document.getElementById("date-label");
   var playBtn = document.getElementById("play-btn");
+
+  function activeData() { return state.dm[state.metric]; }
+
+  // 当前指标下某行业某日的值（share 模式画超配倍数）
+  function valueOf(s, i) {
+    if (state.metric === "share") return s.over_weight[i];
+    return s[state.line][i];
+  }
 
   function zoneOf(v) {
     if (v >= 75) return { t: "过热", c: "zone-hot" };
@@ -57,17 +87,30 @@
     return { t: "极冰", c: "zone-ice" };
   }
 
-  function colorOf(sectors, name) {
-    var i = sectors.findIndex(function (s) { return s.name === name; });
+  function shareZoneOf(v) {
+    if (v >= 1.5) return { t: "超配", c: "zone-hot" };
+    if (v >= 1.0) return { t: "偏高", c: "zone-up" };
+    if (v >= 0.67) return { t: "中性", c: "zone-mid" };
+    return { t: "低配", c: "zone-ice" };
+  }
+
+  // 调色板顺序固定在 price 数据集上，保证同一行业跨指标同色
+  function paletteSectors() {
+    return (state.dm.price && state.dm.price.sectors) || (activeData() ? activeData().sectors : []);
+  }
+
+  function colorOf(name) {
+    var arr = paletteSectors();
+    var i = arr.findIndex(function (s) { return s.name === name; });
     return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
   }
 
   // 当前日期下的可见行业集合（TopN 过滤 + 高亮行业始终保留）
   function visibleSectors() {
-    var line = state.line, end = state.idx;
-    var arr = state.data.sectors.slice();
+    var end = state.idx;
+    var arr = activeData().sectors.slice();
     if (state.topN > 0 && arr.length > state.topN) {
-      arr.sort(function (a, b) { return (b[line][end] == null ? -1e9 : b[line][end]) - (a[line][end] == null ? -1e9 : a[line][end]); });
+      arr.sort(function (a, b) { return nv(b, end) - nv(a, end); });
       var keep = arr.slice(0, state.topN);
       var hl = state.pinned || state.highlight;
       if (hl && !keep.some(function (s) { return s.name === hl; })) {
@@ -79,30 +122,83 @@
     return arr;
   }
 
+  function nv(s, i) { var v = valueOf(s, i); return v == null ? -1e9 : v; }
+
+  function setLoading(text) {
+    document.querySelector("#rank-table tbody").innerHTML =
+      '<tr><td colspan="14" class="loading">' + text + "</td></tr>";
+  }
+
   function load(source) {
     stopPlay();
     state.pinned = state.highlight = null;
-    document.querySelector("#rank-table tbody").innerHTML =
-      '<tr><td colspan="13" class="loading">加载中...</td></tr>';
-    fetch("/api/breadth/rotation?source=" + source)
+    state.dm = { price: null, volume: null, share: null };
+    var seq = ++state.loadSeq;
+    setLoading("加载中...");
+    Promise.all([
+      fetch("/api/breadth/rotation?source=" + source + "&metric=price").then(function (r) { return r.json(); }),
+      fetch("/api/breadth/rotation?source=" + source + "&metric=volume").then(function (r) { return r.json(); }),
+    ]).then(function (rs) {
+      if (seq !== state.loadSeq) return null;
+      state.dm.price = rs[0];
+      state.dm.volume = rs[1];
+      if (state.metric === "share") return ensureShare();  // 当前停留在占比视图时一并加载
+      return null;
+    }).then(function () {
+      if (seq !== state.loadSeq) return;
+      var d = activeData();
+      if (!d || !d.dates.length) { setLoading("无数据"); return; }
+      state.idx = Math.max(0, d.dates.length - 1);
+      slider.max = String(Math.max(0, d.dates.length - 1));
+      slider.value = String(state.idx);
+      render();
+    }).catch(function (e) {
+      if (seq !== state.loadSeq) return;
+      setLoading("加载失败: " + e);
+    });
+  }
+
+  // share 数据集按需加载（服务端现算，较慢）
+  function ensureShare() {
+    if (state.dm.share) return Promise.resolve();
+    var seq = state.loadSeq;
+    setLoading("成交占比现算中（约几秒）...");
+    return fetch("/api/breadth/amount-share?source=" + state.source)
       .then(function (r) { return r.json(); })
-      .then(function (data) {
-        state.data = data;
-        state.idx = Math.max(0, data.dates.length - 1);
-        slider.max = String(Math.max(0, data.dates.length - 1));
-        slider.value = String(state.idx);
-        render();
-      })
-      .catch(function (e) {
-        document.querySelector("#rank-table tbody").innerHTML =
-          '<tr><td colspan="13" class="loading">加载失败: ' + e + "</td></tr>";
+      .then(function (d) {
+        if (seq !== state.loadSeq) throw new Error("stale");
+        state.dm.share = d;
       });
   }
 
+  function setMetric(m) {
+    if (state.metric === m) return;
+    var cur = activeData();
+    var curDate = cur && cur.dates.length ? cur.dates[state.idx] : null;
+    state.metric = m;
+    document.getElementById("metric-price").classList.toggle("active", m === "price");
+    document.getElementById("metric-volume").classList.toggle("active", m === "volume");
+    document.getElementById("metric-share").classList.toggle("active", m === "share");
+    document.getElementById("line-wrap").style.display = m === "share" ? "none" : "";
+    var ready = m === "share" ? ensureShare() : Promise.resolve();
+    ready.then(function () {
+      var d = activeData();
+      if (!d || !d.dates.length) { setLoading("无数据"); return; }
+      var ni = curDate ? d.dates.indexOf(curDate) : -1;
+      state.idx = ni >= 0 ? ni : d.dates.length - 1;
+      slider.max = String(Math.max(0, d.dates.length - 1));
+      slider.value = String(state.idx);
+      render();
+    }).catch(function (e) {
+      if (e && e.message === "stale") return;
+      setLoading("加载失败: " + e);
+    });
+  }
+
   function render() {
-    if (!state.data || !state.data.dates.length) return;
-    var dates = state.data.dates;
-    dateLabel.textContent = dates[state.idx];
+    var d = activeData();
+    if (!d || !d.dates.length) return;
+    dateLabel.textContent = d.dates[state.idx];
     if (state.view === "lines") drawLines();
     else drawHeatmap();
     renderTable();
@@ -126,17 +222,28 @@
     return [start, end];
   }
 
+  function chartTitle(sectorCnt, totalCnt) {
+    var d = activeData();
+    var t = "行业轮动 · " + METRIC_TITLE[state.metric] + " · ";
+    t += state.metric === "share" ? "超配倍数(vs 60日均值)" : LINE_NAME[state.metric][state.line];
+    t += " · 截至 " + d.dates[state.idx];
+    if (state.topN > 0) t += " · Top " + Math.min(state.topN, sectorCnt) + "/" + totalCnt;
+    return t;
+  }
+
   // ----------------------------------------------------------------
   // 折线图
   // ----------------------------------------------------------------
   function drawLines() {
-    var line = state.line;
-    var dates = state.data.dates;
-    var all = state.data.sectors;
+    var d = activeData();
+    var dates = d.dates;
+    var all = d.sectors;
     var range = viewRange();
     var start = range[0], end = range[1];
     var sectors = visibleSectors();
     var hl = state.pinned || state.highlight;
+    var isShare = state.metric === "share";
+    var refLines = isShare ? REF_LINES_SHARE : REF_LINES_BREADTH;
 
     var c = setupCanvas(600);
     var ctx = c.ctx, W = c.W, H = c.H;
@@ -144,15 +251,20 @@
     var lo = Infinity, hi = -Infinity;
     sectors.forEach(function (s) {
       for (var i = start; i <= end; i++) {
-        var v = s[line][i];
+        var v = valueOf(s, i);
         if (v == null) continue;
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
     });
-    if (!isFinite(lo)) { lo = 0; hi = 100; }
-    lo = Math.min(lo - 5, -5);
-    hi = Math.max(hi + 5, 105);
+    if (!isFinite(lo)) { lo = isShare ? 0.4 : 0; hi = isShare ? 1.6 : 100; }
+    if (isShare) {
+      lo = Math.min(lo - 0.1, 0.4);
+      hi = Math.max(hi + 0.1, 1.6);
+    } else {
+      lo = Math.min(lo - 5, -5);
+      hi = Math.max(hi + 5, 105);
+    }
 
     var padL = 44, padR = 190, padT = 28, padB = 34;
     var plotW = W - padL - padR, plotH = H - padT - padB;
@@ -161,7 +273,7 @@
 
     // 参考线 + y 轴
     ctx.font = "11px Inter, sans-serif";
-    REF_LINES.forEach(function (r) {
+    refLines.forEach(function (r) {
       var y = yOf(r.y);
       ctx.strokeStyle = r.color;
       ctx.globalAlpha = 0.4;
@@ -175,9 +287,10 @@
     });
     ctx.fillStyle = "#64748b";
     ctx.textAlign = "right";
-    [100, 75, 50, 25, 0, -25, -50].forEach(function (v) {
+    var yTicks = isShare ? [2, 1.5, 1.25, 1, 0.75, 0.5, 0.25, 0] : [100, 75, 50, 25, 0, -25, -50];
+    yTicks.forEach(function (v) {
       if (v < lo || v > hi) return;
-      ctx.fillText(String(v), padL - 6, yOf(v) + 3);
+      ctx.fillText(isShare ? v.toFixed(2).replace(/0+$/, "").replace(/\.$/, "") : String(v), padL - 6, yOf(v) + 3);
     });
 
     // x 轴日期
@@ -195,16 +308,13 @@
     ctx.fillStyle = "#cbd5e1";
     ctx.textAlign = "left";
     ctx.font = "bold 13px Inter, 'PingFang SC', 'Microsoft YaHei', sans-serif";
-    var title = "行业轮动 · " + LINE_NAME[line] + " · 截至 " + dates[end];
-    if (state.topN > 0) title += " · Top " + Math.min(state.topN, sectors.length) + "/" + all.length;
-    ctx.fillText(title, padL, 17);
+    ctx.fillText(chartTitle(sectors.length, all.length), padL, 17);
 
     function drawSector(s, dimmed) {
-      var color = colorOf(all, s.name);
-      var arr = s[line];
+      var color = colorOf(s.name);
       var isHl = hl === s.name;
       for (var i = start + 1; i <= end; i++) {
-        var v0 = arr[i - 1], v1 = arr[i];
+        var v0 = valueOf(s, i - 1), v1 = valueOf(s, i);
         if (v0 == null || v1 == null) continue;
         var rising = v1 >= v0;
         ctx.strokeStyle = color;
@@ -237,10 +347,10 @@
       if (s) drawSector(s, false);
     }
 
-    // 金叉/死叉标记（▲金叉红 / ▼死叉绿；涉及长线的更大；中位交叉空心降噪）
+    // 金叉/死叉与双交叉序列标记（仅价格/量能宽度，成交占比无三线结构）
     var visibleNames = {};
     sectors.forEach(function (s) { visibleNames[s.name] = 1; });
-    (state.data.crosses || []).forEach(function (ev) {
+    (d.crosses || []).forEach(function (ev) {
       if (ev.i < start || ev.i > end || !visibleNames[ev.sector]) return;
       var dimmed = hl && hl !== ev.sector;
       var strong = ev.zone !== "中位";
@@ -250,8 +360,7 @@
       drawTriangle(ctx, xOf(ev.i), yOf(ev.value), size, golden,
         golden ? "#f87171" : "#4ade80", strong, dimmed ? 0.1 : strong ? 0.95 : 0.4);
     });
-    // 双金叉/双死叉序列（中期主升/主跌确认）：星标
-    (state.data.sequences || []).forEach(function (ev) {
+    (d.sequences || []).forEach(function (ev) {
       if (ev.i < start || ev.i > end || !visibleNames[ev.sector]) return;
       var dimmed = hl && hl !== ev.sector;
       var up = ev.kind === "double_golden";
@@ -267,12 +376,12 @@
     var srLabels = slopeRank(end);
     var labels = [];
     sectors.forEach(function (s) {
-      var v = s[line][end];
+      var v = valueOf(s, end);
       if (v == null) return;
-      var prev = end > 0 ? s[line][end - 1] : null;
+      var prev = end > 0 ? valueOf(s, end - 1) : null;
       var arrow = prev == null ? "" : v >= prev ? "↑" : "↓";
       var rocket = srLabels[s.name] && srLabels[s.name].rankChg >= ROCKET_RANK_CHG ? " 🚀" : "";
-      labels.push({ name: s.name, v: v, text: s.name + " " + v.toFixed(1) + arrow + rocket, color: colorOf(all, s.name) });
+      labels.push({ name: s.name, v: v, text: s.name + " " + fmtVal(v) + arrow + rocket, color: colorOf(s.name) });
     });
     labels.sort(function (a, b) { return a.v - b.v; });
     var yTop = padT + 10, yBot = padT + plotH - 10;
@@ -312,6 +421,8 @@
     });
   }
 
+  function fmtVal(v) { return state.metric === "share" ? v.toFixed(2) : v.toFixed(1); }
+
   function drawTriangle(ctx, x, y, size, up, color, filled, alpha) {
     ctx.globalAlpha = alpha;
     ctx.beginPath();
@@ -328,12 +439,13 @@
 
   // 斜率与排名变化：当前日期 vs SLOPE_WINDOW 日前（卢老师: 穿越多个行业向上 = 领头行业/赔率）
   function slopeRank(end) {
-    var line = state.line, prevIdx = end - SLOPE_WINDOW, out = {};
+    var prevIdx = end - SLOPE_WINDOW, out = {};
     if (prevIdx < 0) return out;
+    var d = activeData();
     var rankOf = function (idx) {
       var arr = [];
-      state.data.sectors.forEach(function (s) {
-        var v = s[line][idx];
+      d.sectors.forEach(function (s) {
+        var v = valueOf(s, idx);
         if (v != null) arr.push({ name: s.name, v: v });
       });
       arr.sort(function (a, b) { return b.v - a.v; });
@@ -342,8 +454,8 @@
       return m;
     };
     var rankNow = rankOf(end), rankPrev = rankOf(prevIdx);
-    state.data.sectors.forEach(function (s) {
-      var v0 = s[line][prevIdx], v1 = s[line][end];
+    d.sectors.forEach(function (s) {
+      var v0 = valueOf(s, prevIdx), v1 = valueOf(s, end);
       if (v0 == null || v1 == null) return;
       out[s.name] = { chg: v1 - v0, rankChg: (rankPrev[s.name] || 0) - (rankNow[s.name] || 0) };
     });
@@ -353,17 +465,47 @@
   // 当前日期向前回看，每个行业最近的交叉/序列信号
   function latestSignalMap() {
     var end = state.idx, map = {};
-    (state.data.crosses || []).forEach(function (ev) {
+    var d = activeData();
+    (d.crosses || []).forEach(function (ev) {
       if (ev.i > end || end - ev.i > CROSS_LOOKBACK) return;
       var cur = map[ev.sector];
       if (!cur || ev.i > cur.i) map[ev.sector] = ev;
     });
-    (state.data.sequences || []).forEach(function (ev) {
+    (d.sequences || []).forEach(function (ev) {
       if (ev.i > end || end - ev.i > CROSS_LOOKBACK) return;
       var cur = map[ev.sector];
       if (!cur || ev.i >= cur.i) map[ev.sector] = ev;  // 序列信号优先
     });
     return map;
+  }
+
+  // 量价状态：价格短线 × 量能短线方向组合（引擎 short_up = diff>0，这里同口径推导）
+  function vpStates() {
+    var p = state.dm.price, v = state.dm.volume, out = {};
+    if (!p || !v || !p.dates.length || !v.dates.length) return out;
+    var dateStr = activeData().dates[state.idx];
+    var pi = p.dates.indexOf(dateStr);
+    var vi = v.dates.indexOf(dateStr);
+    if (pi < 0 || vi < 0) return out;
+    var vByName = {};
+    v.sectors.forEach(function (s) { vByName[s.name] = s; });
+    p.sectors.forEach(function (ps) {
+      var vs = vByName[ps.name];
+      if (!vs) return;
+      var pv = ps.short[pi], vv = vs.short[vi];
+      if (pv == null || vv == null) return;
+      var pPrev = pi > 0 ? ps.short[pi - 1] : null;
+      var vPrev = vi > 0 ? vs.short[vi - 1] : null;
+      var pUp = pPrev == null ? false : pv > pPrev;
+      var vUp = vPrev == null ? false : vv > vPrev;
+      var st;
+      if (pUp && vUp) st = "resonance";
+      else if (pUp) st = "topdiv";
+      else if (vUp) st = pv < 35 ? "bottomvol" : "volfall";
+      else st = "shrink";
+      out[ps.name] = { state: st, pv: pv, vv: vv, pUp: pUp, vUp: vUp };
+    });
+    return out;
   }
 
   function roundRect(ctx, x, y, w, h, r) {
@@ -387,18 +529,28 @@
     return "hsl(" + hue + ", 75%, " + light + "%)";
   }
 
+  function shareHeatColor(v) {
+    // 超配倍数：1 中性暗色；>=1.5 渐深红；<=0.67 渐深青
+    var dev = v - 1;
+    if (dev >= 0) {
+      var t = Math.min(1, dev / 0.8);
+      return "hsl(0, 72%, " + (16 + t * 40) + "%)";
+    }
+    var t2 = Math.min(1, -dev / 0.5);
+    return "hsl(195, 72%, " + (16 + t2 * 40) + "%)";
+  }
+
   function drawHeatmap() {
-    var line = state.line;
-    var dates = state.data.dates;
+    var d = activeData();
+    var dates = d.dates;
     var range = viewRange();
     var start = range[0], end = range[1];
     var hl = state.pinned || state.highlight;
+    var isShare = state.metric === "share";
+    var colorFn = isShare ? shareHeatColor : heatColor;
 
     // 行业按当前值降序
-    var sectors = state.data.sectors.slice().sort(function (a, b) {
-      var va = a[line][end], vb = b[line][end];
-      return (vb == null ? -1e9 : vb) - (va == null ? -1e9 : va);
-    });
+    var sectors = d.sectors.slice().sort(function (a, b) { return nv(b, end) - nv(a, end); });
     if (state.topN > 0 && sectors.length > state.topN) sectors = sectors.slice(0, state.topN);
 
     var rowH = 22, padL = 130, padR = 66, padT = 30, padB = 40;
@@ -416,16 +568,16 @@
     ctx.fillStyle = "#cbd5e1";
     ctx.font = "bold 13px Inter, 'PingFang SC', 'Microsoft YaHei', sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText("行业轮动热力图 · " + LINE_NAME[line] + " · 截至 " + dates[end], padL, 18);
+    ctx.fillText("行业轮动热力图 · " + METRIC_TITLE[state.metric] + (isShare ? "(超配倍数)" : "") + " · 截至 " + dates[end], padL, 18);
 
     // 单元格
     sectors.forEach(function (s, r) {
       var y = padT + r * rowH;
       var dimmed = hl && hl !== s.name;
       for (var i = start; i <= end; i++) {
-        var v = s[line][i];
+        var v = valueOf(s, i);
         if (v == null) continue;
-        ctx.fillStyle = heatColor(v);
+        ctx.fillStyle = colorFn(v);
         ctx.globalAlpha = dimmed ? 0.15 : 1;
         ctx.fillRect(padL + (i - start) * cellW, y + 1, cellW - 0.4, rowH - 2);
       }
@@ -436,14 +588,14 @@
       ctx.textAlign = "right";
       ctx.fillText(s.name, padL - 6, y + rowH / 2 + 3.5);
       // 当前值
-      var cv = s[line][end];
+      var cv = valueOf(s, end);
       if (cv != null) {
-        var prev = end > 0 ? s[line][end - 1] : null;
-        ctx.fillStyle = heatColor(cv);
+        var prev = end > 0 ? valueOf(s, end - 1) : null;
+        ctx.fillStyle = colorFn(cv);
         ctx.globalAlpha = dimmed ? 0.3 : 1;
         ctx.textAlign = "left";
         ctx.font = "bold 11px Inter, sans-serif";
-        ctx.fillText(cv.toFixed(0) + (prev == null ? "" : cv >= prev ? "↑" : "↓"), padL + plotW + 6, y + rowH / 2 + 3.5);
+        ctx.fillText(fmtVal(cv) + (prev == null ? "" : cv >= prev ? "↑" : "↓"), padL + plotW + 6, y + rowH / 2 + 3.5);
         ctx.globalAlpha = 1;
       }
     });
@@ -472,40 +624,77 @@
   // ----------------------------------------------------------------
   // 排行表
   // ----------------------------------------------------------------
+  var HEAD_BREADTH = ["#", "行业", "值", "方向", "位置", "交叉", "量价状态", "5日变动", "排名变化", "仓位%", "短线", "中线", "长线", "股票数"];
+  var HEAD_SHARE = ["#", "行业", "超配", "方向", "位置", "占比%", "MA5", "MA20", "量价状态", "5日变动", "排名变化", "股票数"];
+
   function renderTable() {
-    var line = state.line, end = state.idx;
+    var d = activeData();
+    var end = state.idx;
+    var isShare = state.metric === "share";
+    var valueName = state.metric === "price" ? "均占" : state.metric === "volume" ? "量宽" : "超配";
+    var head = isShare ? HEAD_SHARE.slice() : HEAD_BREADTH.slice();
+    head[2] = valueName;
+    document.getElementById("rank-head").innerHTML =
+      head.map(function (h) { return "<th>" + h + "</th>"; }).join("");
+
     var sr = slopeRank(end);
-    var rows = state.data.sectors.map(function (s) {
-      var v = s[line][end];
+    var vp = vpStates();
+    var rows = d.sectors.map(function (s) {
+      var v = valueOf(s, end);
       if (v == null) return null;
-      var prev = end > 0 ? s[line][end - 1] : null;
+      var prev = end > 0 ? valueOf(s, end - 1) : null;
       var e = sr[s.name] || {};
-      return { name: s.name, v: v, up: prev == null ? true : v >= prev, pos: s.position[end], short: s.short[end], mid: s.mid[end], long: s.long[end], cnt: s.stock_cnt, chg: e.chg, rankChg: e.rankChg };
+      var row = {
+        name: s.name, v: v, up: prev == null ? true : v >= prev, cnt: s.stock_cnt,
+        chg: e.chg, rankChg: e.rankChg,
+      };
+      if (isShare) {
+        row.share = s.share[end]; row.ma5 = s.share_ma5[end]; row.ma20 = s.share_ma20[end];
+      } else {
+        row.pos = s.position[end]; row.short = s.short[end]; row.mid = s.mid[end]; row.long = s.long[end];
+      }
+      return row;
     }).filter(Boolean);
     if (state.sortBy === "chg") rows.sort(function (a, b) { return (b.chg == null ? -1e9 : b.chg) - (a.chg == null ? -1e9 : a.chg); });
     else if (state.sortBy === "rank") rows.sort(function (a, b) { return (b.rankChg == null ? -1e9 : b.rankChg) - (a.rankChg == null ? -1e9 : a.rankChg); });
     else rows.sort(function (a, b) { return b.v - a.v; });
+
     var hl = state.pinned || state.highlight;
     var sigMap = latestSignalMap();
     var html = rows.map(function (r, i) {
-      var z = zoneOf(r.v);
       var cls = r.up ? "up" : "down";
-      var sw = "<span class='swatch' style='background:" + colorOf(state.data.sectors, r.name) + "'></span>";
-      return "<tr data-name='" + r.name + "'" + (hl === r.name ? " class='hl'" : "") + ">" +
+      var z = isShare ? shareZoneOf(r.v) : zoneOf(r.v);
+      var sw = "<span class='swatch' style='background:" + colorOf(r.name) + "'></span>";
+      var cells =
         "<td class='muted'>" + (i + 1) + "</td>" +
         "<td>" + sw + r.name + "</td>" +
-        "<td class='" + cls + "' style='font-weight:700'>" + r.v.toFixed(1) + "</td>" +
+        "<td class='" + cls + "' style='font-weight:700'>" + fmtVal(r.v) + "</td>" +
         "<td class='" + cls + "'>" + (r.up ? "↑" : "↓") + "</td>" +
-        "<td><span class='zone " + z.c + "'>" + z.t + "</span></td>" +
-        "<td>" + signalCell(sigMap[r.name], state.idx) + "</td>" +
-        "<td class='" + (r.chg == null ? "" : r.chg >= 0 ? "up" : "down") + "'>" + (r.chg == null ? "-" : (r.chg >= 0 ? "+" : "") + r.chg.toFixed(1)) + "</td>" +
-        "<td class='" + (r.rankChg == null ? "" : r.rankChg > 0 ? "up" : r.rankChg < 0 ? "down" : "") + "'>" + (r.rankChg == null ? "-" : r.rankChg > 0 ? "+" + r.rankChg : r.rankChg) + (r.rankChg >= ROCKET_RANK_CHG ? " 🚀" : "") + "</td>" +
-        "<td>" + (r.pos == null ? "-" : r.pos.toFixed(0)) + "</td>" +
-        "<td>" + fmt(r.short) + "</td>" +
-        "<td>" + fmt(r.mid) + "</td>" +
-        "<td>" + fmt(r.long) + "</td>" +
-        "<td class='muted'>" + r.cnt + "</td>" +
-        "</tr>";
+        "<td><span class='zone " + z.c + "'>" + z.t + "</span></td>";
+      if (isShare) {
+        cells +=
+          "<td>" + (r.share == null ? "-" : r.share.toFixed(2)) + "</td>" +
+          "<td>" + (r.ma5 == null ? "-" : r.ma5.toFixed(2)) + "</td>" +
+          "<td>" + (r.ma20 == null ? "-" : r.ma20.toFixed(2)) + "</td>";
+      } else {
+        cells += "<td>" + signalCell(sigMap[r.name], end) + "</td>";
+      }
+      cells += "<td>" + vpCell(vp[r.name]) + "</td>";
+      if (isShare) {
+        cells +=
+          "<td class='" + (r.chg == null ? "" : r.chg >= 0 ? "up" : "down") + "'>" + (r.chg == null ? "-" : (r.chg >= 0 ? "+" : "") + r.chg.toFixed(2)) + "</td>" +
+          "<td class='" + (r.rankChg == null ? "" : r.rankChg > 0 ? "up" : r.rankChg < 0 ? "down" : "") + "'>" + (r.rankChg == null ? "-" : r.rankChg > 0 ? "+" + r.rankChg : r.rankChg) + (r.rankChg >= ROCKET_RANK_CHG ? " 🚀" : "") + "</td>";
+      } else {
+        cells +=
+          "<td class='" + (r.chg == null ? "" : r.chg >= 0 ? "up" : "down") + "'>" + (r.chg == null ? "-" : (r.chg >= 0 ? "+" : "") + r.chg.toFixed(1)) + "</td>" +
+          "<td class='" + (r.rankChg == null ? "" : r.rankChg > 0 ? "up" : r.rankChg < 0 ? "down" : "") + "'>" + (r.rankChg == null ? "-" : r.rankChg > 0 ? "+" + r.rankChg : r.rankChg) + (r.rankChg >= ROCKET_RANK_CHG ? " 🚀" : "") + "</td>" +
+          "<td>" + (r.pos == null ? "-" : r.pos.toFixed(0)) + "</td>" +
+          "<td>" + fmt(r.short) + "</td>" +
+          "<td>" + fmt(r.mid) + "</td>" +
+          "<td>" + fmt(r.long) + "</td>";
+      }
+      cells += "<td class='muted'>" + r.cnt + "</td>";
+      return "<tr data-name='" + r.name + "'" + (hl === r.name ? " class='hl'" : "") + ">" + cells + "</tr>";
     }).join("");
     var tbody = document.querySelector("#rank-table tbody");
     tbody.innerHTML = html;
@@ -514,6 +703,13 @@
       tr.addEventListener("mouseleave", function () { setHighlight(null, false); });
       tr.addEventListener("click", function () { togglePin(tr.dataset.name); });
     });
+  }
+
+  function vpCell(e) {
+    if (!e) return "<span class='muted'>-</span>";
+    var l = VP_LABEL[e.state];
+    return "<span class='vp " + l.c + "' title='价" + e.pv.toFixed(0) + (e.pUp ? "↑" : "↓") +
+      " / 量" + e.vv.toFixed(0) + (e.vUp ? "↑" : "↓") + "'>" + l.t + "</span>";
   }
 
   function signalCell(sig, end) {
@@ -551,15 +747,46 @@
     return { x: e.clientX - rect.left, y: e.clientY - rect.top, rect: rect };
   }
 
+  // 悬停提示：同时给出价格/量能短线宽度（成交占比模式下加占比与超配）
+  function tipText(name, dateStr, val) {
+    var txt = name + " · " + dateStr + " · ";
+    if (state.metric === "share") {
+      var s = activeData().sectors.find(function (x) { return x.name === name; });
+      var i = activeData().dates.indexOf(dateStr);
+      var share = s && i >= 0 ? s.share[i] : null;
+      txt += "占比 " + (share == null ? "-" : share.toFixed(2) + "%") + " · 超配 " + (val == null ? "-" : val.toFixed(2));
+      return txt;
+    }
+    var p = state.dm.price, v = state.dm.volume;
+    var pv = null, vv = null;
+    if (p) {
+      var pi = p.dates.indexOf(dateStr);
+      var ps = p.sectors.find(function (x) { return x.name === name; });
+      if (ps && pi >= 0) pv = ps.short[pi];
+    }
+    if (v) {
+      var vi = v.dates.indexOf(dateStr);
+      var vs = v.sectors.find(function (x) { return x.name === name; });
+      if (vs && vi >= 0) vv = vs.short[vi];
+    }
+    txt += "价 " + (pv == null ? "-" : pv.toFixed(1)) + " / 量 " + (vv == null ? "-" : vv.toFixed(1));
+    if (state.metric === "volume" || state.metric === "price") {
+      txt += " · " + METRIC_TITLE[state.metric] + " " + (val == null ? "-" : val.toFixed(1));
+    }
+    return txt;
+  }
+
   canvas.addEventListener("mousemove", function (e) {
     var p = canvasPos(e);
+    var d = activeData();
+    if (!d) return;
     if (state.view === "lines") {
       var hit = null;
       state.labelHits.forEach(function (h) {
         if (p.x >= h.x0 && p.x <= h.x1 && p.y >= h.y0 && p.y <= h.y1) hit = h.name;
       });
       setHighlight(hit, true);
-      if (hit) showTip(p, hit);
+      if (hit) showTip(p, tipText(hit, d.dates[state.idx], valueOf(d.sectors.find(function (x) { return x.name === hit; }), state.idx)));
       else hideTip();
     } else if (state.heatHits) {
       var hh = state.heatHits;
@@ -567,10 +794,10 @@
       var row = Math.floor((p.y - hh.padT) / hh.rowH);
       if (col >= hh.start && col <= hh.end && row >= 0 && row < hh.sectors.length) {
         var name = hh.sectors[row];
-        var s = state.data.sectors.find(function (x) { return x.name === name; });
-        var v = s ? s[state.line][col] : null;
+        var s = d.sectors.find(function (x) { return x.name === name; });
+        var v = s ? valueOf(s, col) : null;
         setHighlight(name, true);
-        if (v != null) showTip(p, name + " · " + state.data.dates[col] + " · " + LINE_NAME[state.line] + " " + v.toFixed(1));
+        if (v != null) showTip(p, tipText(name, d.dates[col], v));
       } else {
         setHighlight(null, true);
         hideTip();
@@ -585,7 +812,7 @@
   function showTip(p, text) {
     tip.textContent = text;
     tip.style.display = "block";
-    tip.style.left = Math.min(p.x + 14, p.rect.width - 200) + "px";
+    tip.style.left = Math.min(p.x + 14, p.rect.width - 260) + "px";
     tip.style.top = (p.y + 12) + "px";
   }
   function hideTip() { tip.style.display = "none"; }
@@ -601,16 +828,17 @@
   }
 
   playBtn.addEventListener("click", function () {
-    if (!state.data) return;
+    var d = activeData();
+    if (!d) return;
     if (state.playing) { stopPlay(); return; }
     state.playing = true;
     playBtn.textContent = "⏸ 暂停";
     playBtn.classList.add("playing");
-    if (state.idx >= state.data.dates.length - 1) state.idx = 0;
+    if (state.idx >= d.dates.length - 1) state.idx = 0;
     state.timer = setInterval(function () {
       state.idx++;
-      if (state.idx >= state.data.dates.length - 1) {
-        state.idx = state.data.dates.length - 1;
+      if (state.idx >= d.dates.length - 1) {
+        state.idx = d.dates.length - 1;
         stopPlay();
       }
       slider.value = String(state.idx);
@@ -626,6 +854,9 @@
     state.source = e.target.value;
     load(state.source);
   });
+  document.getElementById("metric-price").addEventListener("click", function () { setMetric("price"); });
+  document.getElementById("metric-volume").addEventListener("click", function () { setMetric("volume"); });
+  document.getElementById("metric-share").addEventListener("click", function () { setMetric("share"); });
   document.getElementById("line-sel").addEventListener("change", function (e) {
     state.line = e.target.value;
     render();
