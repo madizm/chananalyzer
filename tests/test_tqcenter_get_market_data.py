@@ -1,4 +1,6 @@
+import os
 import pandas as pd
+import pytest
 
 from TdxLib.tqcenter import tq
 
@@ -50,6 +52,8 @@ def test_get_market_data_returns_filtered_kline_frame(monkeypatch):
 def test_get_market_data_fetches_real_data():
     strategy_path = r"D:\workspace-python\chananalyzer\tests\test_tqcenter_get_market_data.py"
     dll_path = r"D:\tdx_new\PYPlugins\TPythClient.dll"
+    if not os.path.exists(dll_path):
+        pytest.skip("TPythClient.dll 不存在（非 Windows TQ 环境），跳过真实数据测试")
 
     tq.initialize(path=strategy_path, dll_path=dll_path)
     try:
