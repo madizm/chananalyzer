@@ -87,6 +87,21 @@ def _price_span(bars: List[Dict[str, Any]]) -> float:
     return max(max_price - min_price, max(abs(max_price), 1.0) * 0.03)
 
 
+def _format_attribution_summary(attributions: Optional[Dict[str, List[Dict[str, Any]]]]) -> str:
+    if not attributions:
+        return ""
+    parts: List[str] = []
+    pos_items = attributions.get("positive") or []
+    neg_items = attributions.get("negative") or []
+    if pos_items:
+        pos_text = ", ".join(f"{item['feature']}(+{item['deltaProb']:.1%})" for item in pos_items[:2])
+        parts.append(f"加分: {pos_text}")
+    if neg_items:
+        neg_text = ", ".join(f"{item['feature']}({item['deltaProb']:.1%})" for item in neg_items[:2])
+        parts.append(f"扣分: {neg_text}")
+    return "; " + " | ".join(parts) if parts else ""
+
+
 def _marker_payload(
     *,
     code: str,
@@ -97,6 +112,8 @@ def _marker_payload(
     label_group: str,
     price_span: float,
     model_dir: str,
+    quality_probability: Optional[float] = None,
+    attributions: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     is_buy = signal_side == "buy"
     price = float(klu.low if is_buy else klu.high)
@@ -120,7 +137,18 @@ def _marker_payload(
         bi_end_time=bi_end_time,
         bi_direction=bi_direction,
     )
-    return {
+    composite_score = (
+        float(probability) * float(quality_probability)
+        if quality_probability is not None
+        else None
+    )
+    quality_tip = (
+        f"; 盈利质量 {quality_probability:.1%} (综合 {composite_score:.1%})"
+        if quality_probability is not None and composite_score is not None
+        else ""
+    )
+    attr_tip = _format_attribution_summary(attributions)
+    payload = {
         "signalKey": signal_key,
         "time": int(klu.time.ts),
         "price": price,
@@ -139,17 +167,21 @@ def _marker_payload(
         "biDirection": bi_direction,
         "status": "stable_predicted",
         "stabilityProbability": probability,
+        "qualityProbability": quality_probability,
+        "compositeScore": composite_score,
+        "attributions": attributions,
         "labelMode": "stability",
         "labelSource": "trained_model",
         "scoringMode": "final_structure",
         "modelDir": model_dir,
         "tooltip": (
             f"{MODEL_GROUPS[label_group]['name']} {MODEL_GROUPS[label_group]['target_types']} "
-            f"{'买' if is_buy else '卖'}点稳定概率 {probability:.1%}; "
-            f"signal={klu.time.to_str()}"
+            f"{'买' if is_buy else '卖'}点稳定概率 {probability:.1%}"
+            f"{quality_tip}; signal={klu.time.to_str()}{attr_tip}"
         ),
         "rawTime": klu.time.to_str(),
     }
+    return payload
 
 
 def _parent_context(parent_dates, parent_context_by_date, entry_klu):
@@ -207,14 +239,25 @@ def _scan_first_group(code: str, begin: str, end: Optional[str], price_span: flo
                 latest_previous_bsp(sorted_bsp_list, bi.idx),
                 _parent_context(parent_dates, parent_context_by_date, entry_klu),
                 child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=entry_klu.time.to_str(),
             )
             entries.append((entry_klu, bi, feature))
         if entries:
+            feature_list = [item[2] for item in entries]
             probabilities, model_dir, descriptor = _predict_probabilities(
-                code, "first", signal_side, [item[2] for item in entries]
+                code, "first", signal_side, feature_list
             )
+            quality_pred = DEFAULT_STABILITY_MODEL_REGISTRY.predict_quality(
+                code, "first", signal_side, feature_list
+            )
+            quality_probs = quality_pred.probabilities if quality_pred is not None else [None] * len(entries)
             loaded_models[signal_side] = descriptor
-            for (entry_klu, bi, _feature), probability in zip(entries, probabilities):
+            for (entry_klu, bi, feature), probability, quality_prob in zip(entries, probabilities, quality_probs):
+                attributions = DEFAULT_STABILITY_MODEL_REGISTRY.explain(
+                    code, "first", signal_side, feature, top_k=3
+                )
                 markers.append(_marker_payload(
                     code=code,
                     klu=entry_klu,
@@ -224,6 +267,8 @@ def _scan_first_group(code: str, begin: str, end: Optional[str], price_span: flo
                     label_group="first",
                     price_span=price_span,
                     model_dir=model_dir,
+                    quality_probability=quality_prob,
+                    attributions=attributions,
                 ))
     return markers, loaded_models
 
@@ -278,14 +323,25 @@ def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: fl
                 latest_previous_first_bsp(sorted_bsp_list, bi.idx, target_is_buy),
                 _parent_context(parent_dates, parent_context_by_date, entry_klu),
                 child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=entry_klu.time.to_str(),
             )
             entries.append((entry_klu, bi, feature))
         if entries:
+            feature_list = [item[2] for item in entries]
             probabilities, model_dir, descriptor = _predict_probabilities(
-                code, "second", signal_side, [item[2] for item in entries]
+                code, "second", signal_side, feature_list
             )
+            quality_pred = DEFAULT_STABILITY_MODEL_REGISTRY.predict_quality(
+                code, "second", signal_side, feature_list
+            )
+            quality_probs = quality_pred.probabilities if quality_pred is not None else [None] * len(entries)
             loaded_models[signal_side] = descriptor
-            for (entry_klu, bi, _feature), probability in zip(entries, probabilities):
+            for (entry_klu, bi, feature), probability, quality_prob in zip(entries, probabilities, quality_probs):
+                attributions = DEFAULT_STABILITY_MODEL_REGISTRY.explain(
+                    code, "second", signal_side, feature, top_k=3
+                )
                 markers.append(_marker_payload(
                     code=code,
                     klu=entry_klu,
@@ -295,6 +351,8 @@ def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: fl
                     label_group="second",
                     price_span=price_span,
                     model_dir=model_dir,
+                    quality_probability=quality_prob,
+                    attributions=attributions,
                 ))
     return markers, loaded_models
 

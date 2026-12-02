@@ -47,7 +47,21 @@ from Debug.strategy_demo7 import (
     write_feature_importance,
     write_libsvm,
 )
-from Debug.bsp_point_in_time_label import collect_bsp_stability_samples_for_code, collect_point_in_time_samples_for_code
+from Debug.bsp_point_in_time_label import (
+    collect_bsp_quality_samples_for_code,
+    collect_bsp_stability_samples_for_code,
+    collect_point_in_time_samples_for_code,
+)
+from Debug.bsp_model_core import (
+    build_bsp_estimator,
+    build_clean_feature_meta,
+    compute_feature_baseline,
+    compute_feature_importance,
+    expected_calibration_error,
+    get_model_params,
+    purge_overlapping_train_samples,
+    safe_brier_score,
+)
 from Debug.strategy_demo8 import (
     bi_matches_signal_side,
     confirmed_bi_feature,
@@ -89,6 +103,8 @@ def label_target_name(target_is_buy: bool) -> str:
 def label_definition_text(target_is_buy: bool, label_mode: str = "point_in_time", label_task: str = "recognition") -> str:
     bi_name = signal_side_bi_name(target_is_buy)
     point_name = signal_side_point_name(target_is_buy)
+    if label_task == "quality":
+        return f"1 表示 decision_time 当时已出现的二类{point_name}(2/2s)在观察窗口内先触达止盈而非止损（买点遵循A股T+1），0 表示触达止损或超时未达标。"
     if label_task == "stability":
         return f"1 表示 decision_time 当时已出现的二类{point_name}(2/2s)在稳定性观察窗口结束时仍保留，0 表示窗口内消失、迁移或类型不再匹配。"
     if label_mode == "point_in_time":
@@ -207,6 +223,11 @@ def second_bi_feature(
     previous_first_bsp=None,
     parent_context=None,
     child_level_chan=None,
+    *,
+    level_chan=None,
+    code: Optional[str] = None,
+    decision_time: Optional[str] = None,
+    include_market_context: bool = True,
 ) -> Dict[str, float]:
     feature = confirmed_bi_feature(
         klus,
@@ -216,6 +237,10 @@ def second_bi_feature(
         previous_bsp,
         parent_context,
         child_level_chan,
+        level_chan=level_chan,
+        code=code,
+        decision_time=decision_time,
+        include_market_context=include_market_context,
     )
     feature.update(macd_distance_feature(klus[pos]))
     feature.update(previous_first_bsp_feature(klus[pos], bi, previous_first_bsp))
@@ -230,6 +255,11 @@ def point_in_time_second_feature_builder(
     sorted_bsp_list: List,
     parent_context=None,
     child_level_chan=None,
+    *,
+    level_chan=None,
+    code: Optional[str] = None,
+    decision_time: Optional[str] = None,
+    include_market_context: bool = True,
 ) -> Dict[str, float]:
     return second_bi_feature(
         final_klus,
@@ -240,6 +270,10 @@ def point_in_time_second_feature_builder(
         latest_previous_first_bsp(sorted_bsp_list, bi.idx, target_is_buy),
         parent_context,
         child_level_chan,
+        level_chan=level_chan,
+        code=code,
+        decision_time=decision_time,
+        include_market_context=include_market_context,
     )
 
 
@@ -255,7 +289,31 @@ def collect_confirmed_bi_samples_for_code(
     stability_bis: int = 0,
     stability_days: int = 0,
     stability_window_mode: str = "any",
+    include_market_context: bool = True,
+    quality_horizon_bars: int = 24,
+    take_profit: float = 0.05,
+    stop_loss: float = 0.03,
 ) -> Tuple[str, List[SignalSample]]:
+    def _builder(*args, **kwargs):
+        kwargs["include_market_context"] = include_market_context
+        return point_in_time_second_feature_builder(*args, **kwargs)
+
+    if label_task == "quality":
+        if label_mode != "point_in_time":
+            raise ValueError("交易质量模型只支持 --label-mode point_in_time")
+        return collect_bsp_quality_samples_for_code(
+            code=code,
+            begin_time=begin_time,
+            end_time=end_time,
+            target_is_buy=target_is_buy,
+            target_bsp_types=set(TARGET_BSP_TYPES),
+            build_chan_fn=build_second_chan,
+            feature_builder=_builder,
+            decision_delay_bars=decision_delay_bars,
+            horizon_bars=quality_horizon_bars,
+            take_profit=take_profit,
+            stop_loss=stop_loss,
+        )
     if label_task == "stability":
         if label_mode != "point_in_time":
             raise ValueError("稳定性模型只支持 --label-mode point_in_time")
@@ -267,7 +325,7 @@ def collect_confirmed_bi_samples_for_code(
             target_bsp_types=set(TARGET_BSP_TYPES),
             dependency_bsp_types=set(FIRST_BSP_TYPES),
             build_chan_fn=build_second_chan,
-            feature_builder=point_in_time_second_feature_builder,
+            feature_builder=_builder,
             decision_delay_bars=decision_delay_bars,
             stability_bars=stability_bars,
             stability_bis=stability_bis,
@@ -285,7 +343,7 @@ def collect_confirmed_bi_samples_for_code(
             target_is_buy=target_is_buy,
             target_bsp_types=set(TARGET_BSP_TYPES),
             build_chan_fn=build_second_chan,
-            feature_builder=point_in_time_second_feature_builder,
+            feature_builder=_builder,
             exit_reason_positive=f"correct_second_{point_name}",
             exit_reason_negative=f"not_second_{point_name}",
             decision_delay_bars=decision_delay_bars,
@@ -340,6 +398,10 @@ def collect_confirmed_bi_samples_for_code(
                 previous_first_bsp,
                 parent_context,
                 child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=ctime_to_str(entry_klu.time),
+                include_market_context=include_market_context,
             ),
             label=1 if bsp is not None else 0,
             signal_time=ctime_to_str(entry_klu.time),
@@ -370,6 +432,10 @@ def collect_confirmed_bi_samples(
     stability_bis: int = 0,
     stability_days: int = 0,
     stability_window_mode: str = "any",
+    include_market_context: bool = True,
+    quality_horizon_bars: int = 24,
+    take_profit: float = 0.05,
+    stop_loss: float = 0.03,
 ) -> List[SignalSample]:
     worker_count = resolve_signal_workers(signal_workers, len(codes))
     samples_by_code: Dict[str, List[SignalSample]] = {}
@@ -390,6 +456,10 @@ def collect_confirmed_bi_samples(
                     stability_bis,
                     stability_days,
                     stability_window_mode,
+                    include_market_context,
+                    quality_horizon_bars,
+                    take_profit,
+                    stop_loss,
                 )
                 samples_by_code[code] = code_samples
                 print(f"{code}: 确认{bi_name}样本 {len(code_samples)}")
@@ -412,6 +482,10 @@ def collect_confirmed_bi_samples(
                     stability_bis,
                     stability_days,
                     stability_window_mode,
+                    include_market_context,
+                    quality_horizon_bars,
+                    take_profit,
+                    stop_loss,
                 ): code
                 for code in codes
             }
@@ -439,22 +513,26 @@ def train_correctness_model(
     target_is_buy: bool,
     label_mode: str = "point_in_time",
     label_task: str = "recognition",
+    model_type: str = "hgb",
+    calibration: str = "none",
+    purge_overlap: bool = True,
 ):
-    x_train = build_matrix(train_samples, feature_meta)
-    y_train = [int(sample.label) for sample in train_samples]
+    effective_train = list(train_samples)
+    purged_count = 0
+    if purge_overlap:
+        effective_train, purged_count = purge_overlapping_train_samples(effective_train, test_samples)
+
+    x_train = build_matrix(effective_train, feature_meta)
+    y_train = [int(sample.label) for sample in effective_train]
     x_test = build_matrix(test_samples, feature_meta)
     y_test = [int(sample.label) for sample in test_samples]
 
-    model = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("clf", RandomForestClassifier(
-            n_estimators=MODEL_PARAMS["n_estimators"],
-            max_depth=MODEL_PARAMS["max_depth"],
-            min_samples_leaf=MODEL_PARAMS["min_samples_leaf"],
-            class_weight=MODEL_PARAMS["class_weight"],
-            random_state=random_state,
-        )),
-    ])
+    model = build_bsp_estimator(
+        model_type=model_type,
+        calibration=calibration,
+        random_state=random_state,
+        sample_count=len(effective_train),
+    )
     model.fit(x_train, y_train)
 
     test_prob = model.predict_proba(x_test)[:, 1]
@@ -462,13 +540,18 @@ def train_correctness_model(
     score_buckets = summarize_score_buckets(test_prob, test_samples)
     top20_bucket = next(row for row in score_buckets if row["top_pct"] == 0.20)
     metrics = {
-        "train_samples": len(train_samples),
+        "train_samples": len(effective_train),
+        "purged_train_samples": purged_count,
         "test_samples": len(test_samples),
         "feature_count": len(feature_meta),
+        "model_type": model_type,
+        "calibration": calibration,
         "train_positive_rate": sum(y_train) / len(y_train),
         "test_positive_rate": sum(y_test) / len(y_test),
         "test_auc": metric_or_none(roc_auc_score, y_test, test_prob),
         "test_average_precision": metric_or_none(average_precision_score, y_test, test_prob),
+        "test_brier_score": safe_brier_score(y_test, test_prob),
+        "test_ece": expected_calibration_error(y_test, test_prob),
         "test_accuracy_at_0_5": float(accuracy_score(y_test, test_pred)),
         "test_precision_at_0_5": float(precision_score(y_test, test_pred, zero_division=0)),
         "test_recall_at_0_5": float(recall_score(y_test, test_pred, zero_division=0)),
@@ -492,6 +575,9 @@ def run_walk_forward_validation(
     min_test_time: Optional[str] = None,
     label_mode: str = "point_in_time",
     label_task: str = "recognition",
+    model_type: str = "hgb",
+    calibration: str = "none",
+    keep_pseudo_features: bool = False,
 ) -> List[Dict]:
     sorted_samples = sorted(samples, key=lambda sample: (sample.open_time, sample.code, sample.open_klu_idx))
     rows = []
@@ -534,7 +620,9 @@ def run_walk_forward_validation(
             rows.append(row)
             continue
 
-        feature_meta = build_feature_meta(train_samples)
+        feature_meta = build_clean_feature_meta(
+            train_samples, keep_pseudo_features=keep_pseudo_features
+        )
         _, window_metrics, _ = train_correctness_model(
             train_samples,
             test_samples,
@@ -544,6 +632,8 @@ def run_walk_forward_validation(
             target_is_buy,
             label_mode,
             label_task,
+            model_type=model_type,
+            calibration=calibration,
         )
         window_metrics.pop("time_period_metrics", None)
         row.update(window_metrics)
@@ -554,9 +644,24 @@ def run_walk_forward_validation(
 
 
 def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict:
-    model_params = dict(MODEL_PARAMS)
-    model_params["random_state"] = args.random_state
+    model_type = getattr(args, "model_type", "hgb")
+    calibration = getattr(args, "calibration", "none")
+    include_market_context = bool(getattr(args, "with_market_context", True))
+    keep_pseudo_features = bool(getattr(args, "keep_pseudo_features", False))
+    model_params = get_model_params(
+        model_type=model_type,
+        calibration=calibration,
+        random_state=args.random_state,
+    )
     target_is_buy = signal_side_is_buy(args.signal_side)
+    if args.label_task == "quality":
+        label_source = "as_of_replay_triple_barrier"
+    elif args.label_task == "stability":
+        label_source = "as_of_replay_stability"
+    elif args.label_mode == "point_in_time":
+        label_source = "as_of_replay"
+    else:
+        label_source = "final_structure"
     return {
         "begin_time": args.begin_time,
         "end_time": args.end_time,
@@ -565,13 +670,18 @@ def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict
         "label_task": args.label_task,
         "label_target": label_target_name(target_is_buy),
         "label_mode": args.label_mode,
-        "label_source": "as_of_replay_stability" if args.label_task == "stability" else ("as_of_replay" if args.label_mode == "point_in_time" else "final_structure"),
+        "label_source": label_source,
         "label_definition": label_definition_text(target_is_buy, args.label_mode, args.label_task),
         "label_decision_delay_bars": args.decision_delay_bars,
         "stability_bars": args.stability_bars,
         "stability_bis": args.stability_bis,
         "stability_days": args.stability_days,
         "stability_window_mode": args.stability_window_mode,
+        "quality_horizon_bars": getattr(args, "quality_horizon_bars", 24),
+        "take_profit": getattr(args, "take_profit", 0.05),
+        "stop_loss": getattr(args, "stop_loss", 0.03),
+        "with_market_context": include_market_context,
+        "keep_pseudo_features": keep_pseudo_features,
         "target_bsp_types": sorted(TARGET_BSP_TYPES),
         "dependency_bsp_types": sorted(FIRST_BSP_TYPES),
         "main_bs_type": MAIN_BS_TYPE,
@@ -618,13 +728,20 @@ def parse_args():
     parser.add_argument("--walk-forward-min-train-samples", type=int, default=100)
     parser.add_argument("--walk-forward-min-test-samples", type=int, default=50)
     parser.add_argument("--signal-workers", type=int, default=0)
-    parser.add_argument("--label-task", choices=["recognition", "stability"], default="recognition", help="recognition 训练二类买卖点识别模型；stability 训练已出现二类买卖点的后续保留概率。")
+    parser.add_argument("--label-task", choices=["recognition", "stability", "quality"], default="recognition", help="recognition 训练二类买卖点识别；stability 训练后续保留概率；quality 训练A股T+1 Triple-Barrier 盈利质量概率。")
     parser.add_argument("--label-mode", choices=["point_in_time", "final"], default="point_in_time", help="point_in_time 使用当时可见结构贴标签；final 使用完整区间最终结构贴标签。")
     parser.add_argument("--decision-delay-bars", type=int, default=0, help="point_in_time 模式下，候选笔结束后至少等待 N 根30M K线再采样。")
     parser.add_argument("--stability-bars", type=int, default=16, help="stability 任务中，观察后续 N 根30M K线后贴稳定性标签。")
     parser.add_argument("--stability-bis", type=int, default=0, help="stability 任务中，观察后续 N 根确认笔后贴稳定性标签。")
     parser.add_argument("--stability-days", type=int, default=0, help="stability 任务中，观察后续 N 个自然日后贴稳定性标签。")
     parser.add_argument("--stability-window-mode", choices=["any", "all"], default="any", help="多个稳定性窗口同时配置时，any 表示任一满足即关闭，all 表示全部满足才关闭。")
+    parser.add_argument("--quality-horizon-bars", type=int, default=24, help="quality 任务观察窗口，默认24根30M K线。")
+    parser.add_argument("--take-profit", type=float, default=0.05, help="quality 任务止盈比例，默认 0.05 (+5%%)。")
+    parser.add_argument("--stop-loss", type=float, default=0.03, help="quality 任务止损比例，默认 0.03 (-3%%)。")
+    parser.add_argument("--model-type", choices=["hgb", "rf", "lgbm"], default="hgb", help="分类器类型：hgb (HistGradientBoosting 默认), rf (旧版随机森林), lgbm。")
+    parser.add_argument("--calibration", choices=["none", "platt", "isotonic"], default="none", help="时间切分概率校准方式：none / platt / isotonic。")
+    parser.add_argument("--with-market-context", action=argparse.BooleanOptionalAction, default=True, help="是否注入T-1行业宽度与全市场RPS特征。")
+    parser.add_argument("--keep-pseudo-features", action="store_true", help="保留 bi_idx 等窗口依赖伪特征（仅用于旧版对照）。")
     parser.add_argument("--output-dir", default=None)
     return parser.parse_args()
 
@@ -632,7 +749,9 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     target_is_buy = signal_side_is_buy(args.signal_side)
-    if args.label_task == "stability":
+    if args.label_task == "quality":
+        default_output_dir = "Debug/model_output/strategy_demo9_quality_buy" if target_is_buy else "Debug/model_output/strategy_demo9_quality_sell"
+    elif args.label_task == "stability":
         default_output_dir = "Debug/model_output/strategy_demo9_stability_buy" if target_is_buy else "Debug/model_output/strategy_demo9_stability_sell"
     else:
         default_output_dir = "Debug/model_output/strategy_demo9_buy" if target_is_buy else "Debug/model_output/strategy_demo9_sell"
@@ -642,8 +761,8 @@ if __name__ == "__main__":
         raise ValueError("--decision-delay-bars 不能小于 0")
     if args.stability_bars < 0 or args.stability_bis < 0 or args.stability_days < 0:
         raise ValueError("--stability-bars/--stability-bis/--stability-days 不能小于 0")
-    if args.label_task == "stability" and args.label_mode != "point_in_time":
-        raise ValueError("--label-task stability 只支持 --label-mode point_in_time")
+    if args.label_task in {"stability", "quality"} and args.label_mode != "point_in_time":
+        raise ValueError(f"--label-task {args.label_task} 只支持 --label-mode point_in_time")
 
     if args.all:
         codes = get_stock_list_from_cache(DB_KL_TYPE, industry=args.industry)
@@ -666,6 +785,10 @@ if __name__ == "__main__":
         args.stability_bis,
         args.stability_days,
         args.stability_window_mode,
+        args.with_market_context,
+        args.quality_horizon_bars,
+        args.take_profit,
+        args.stop_loss,
     )
     if not samples:
         raise ValueError(f"没有生成任何确认{bi_name}样本，请检查数据源连接、股票代码、时间范围或稳定性观察窗口。")
@@ -676,7 +799,10 @@ if __name__ == "__main__":
     ensure_two_classes(train_samples, "训练集")
     ensure_two_classes(test_samples, "测试集")
 
-    feature_meta = build_feature_meta(train_samples)
+    feature_meta = build_clean_feature_meta(
+        train_samples,
+        keep_pseudo_features=args.keep_pseudo_features,
+    )
     score_thresholds = [float(value) for value in args.score_thresholds.split(",") if value.strip()]
     model, metrics, test_prob = train_correctness_model(
         train_samples,
@@ -687,20 +813,33 @@ if __name__ == "__main__":
         target_is_buy,
         args.label_mode,
         args.label_task,
+        model_type=args.model_type,
+        calibration=args.calibration,
     )
+    if args.label_task == "quality":
+        label_source = "as_of_replay_triple_barrier"
+    elif args.label_task == "stability":
+        label_source = "as_of_replay_stability"
+    elif args.label_mode == "point_in_time":
+        label_source = "as_of_replay"
+    else:
+        label_source = "final_structure"
     metrics.update({
         "kl_type": DB_KL_TYPE,
         "parent_kl_type": PARENT_DB_KL_TYPE,
         "child_kl_type": CHILD_DB_KL_TYPE,
         "label_task": args.label_task,
         "label_mode": args.label_mode,
-        "label_source": "as_of_replay_stability" if args.label_task == "stability" else ("as_of_replay" if args.label_mode == "point_in_time" else "final_structure"),
+        "label_source": label_source,
         "label_decision_delay_bars": args.decision_delay_bars,
         "label_target_bsp_types": sorted(TARGET_BSP_TYPES),
         "stability_bars": args.stability_bars,
         "stability_bis": args.stability_bis,
         "stability_days": args.stability_days,
         "stability_window_mode": args.stability_window_mode,
+        "quality_horizon_bars": args.quality_horizon_bars,
+        "take_profit": args.take_profit,
+        "stop_loss": args.stop_loss,
         "split_mode": split_info["mode"],
         "split_time": split_info["split_time"],
         "train_period": split_info["train_period"],
@@ -726,9 +865,21 @@ if __name__ == "__main__":
             split_info["split_time"],
             args.label_mode,
             args.label_task,
+            model_type=args.model_type,
+            calibration=args.calibration,
+            keep_pseudo_features=args.keep_pseudo_features,
         )
 
-    feature_importance = get_feature_importance(model, feature_meta)
+    x_test_eval = build_matrix(test_samples, feature_meta)
+    y_test_eval = [int(sample.label) for sample in test_samples]
+    feature_importance = compute_feature_importance(
+        model,
+        feature_meta,
+        x_eval=x_test_eval,
+        y_eval=y_test_eval,
+        random_state=args.random_state,
+    )
+    feature_baseline = compute_feature_baseline(train_samples, feature_meta)
     score_by_key = {
         (sample.code, sample.open_klu_idx): float(score)
         for sample, score in zip(test_samples, test_prob)
@@ -739,6 +890,8 @@ if __name__ == "__main__":
         pickle.dump(model, fid)
     with (output_dir / "feature.meta.json").open("w", encoding="utf-8") as fid:
         json.dump(feature_meta, fid, ensure_ascii=False, indent=2)
+    with (output_dir / "feature_baseline.json").open("w", encoding="utf-8") as fid:
+        json.dump(feature_baseline, fid, ensure_ascii=False, indent=2)
     with (output_dir / "metrics.json").open("w", encoding="utf-8") as fid:
         json.dump(metrics, fid, ensure_ascii=False, indent=2)
     with (output_dir / "feature_importance.json").open("w", encoding="utf-8") as fid:

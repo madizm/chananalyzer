@@ -14,7 +14,46 @@ from Debug.strategy_demo7 import (
 )
 
 
-FeatureBuilder = Callable[[List, int, object, bool, List, Optional[Dict[str, float]], object], Dict[str, float]]
+def _call_feature_builder(
+    feature_builder: Callable,
+    *,
+    final_klus: List,
+    pos: int,
+    bi: object,
+    target_is_buy: bool,
+    sorted_bsp_list: List,
+    parent_context: Optional[Dict[str, float]],
+    child_level_chan: object,
+    level_chan: object = None,
+    code: Optional[str] = None,
+    decision_time: Optional[str] = None,
+) -> Dict[str, float]:
+    try:
+        return feature_builder(
+            final_klus,
+            pos,
+            bi,
+            target_is_buy,
+            sorted_bsp_list,
+            parent_context,
+            child_level_chan,
+            level_chan=level_chan,
+            code=code,
+            decision_time=decision_time,
+        )
+    except TypeError:
+        return feature_builder(
+            final_klus,
+            pos,
+            bi,
+            target_is_buy,
+            sorted_bsp_list,
+            parent_context,
+            child_level_chan,
+        )
+
+
+FeatureBuilder = Callable[..., Dict[str, float]]
 
 
 @dataclass
@@ -339,14 +378,18 @@ def collect_point_in_time_samples_for_code(
                 continue
 
             bsp = current_target_bsp_by_key.get(key)
-            feature = feature_builder(
-                final_klus,
-                pos,
-                bi,
-                target_is_buy,
-                sorted_bsp_list,
-                pick_parent_context(parent_dates, parent_context_by_date, entry_klu),
-                child_level_chan,
+            feature = _call_feature_builder(
+                feature_builder,
+                final_klus=final_klus,
+                pos=pos,
+                bi=bi,
+                target_is_buy=target_is_buy,
+                sorted_bsp_list=sorted_bsp_list,
+                parent_context=pick_parent_context(parent_dates, parent_context_by_date, entry_klu),
+                child_level_chan=child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=decision_time,
             )
             sample = SignalSample(
                 code=code,
@@ -366,6 +409,240 @@ def collect_point_in_time_samples_for_code(
             )
             sample.exit_reason = exit_reason_positive if sample.label == 1 else exit_reason_negative
             samples.append(sample)
+            seen_keys.add(key)
+
+    return code, samples
+
+
+@dataclass
+class PendingQualitySample:
+    sample: SignalSample
+    sample_key: Tuple[str, str, str, str, str]
+    decision_klu_idx: int
+    decision_date: str
+    entry_price: float
+    target_is_buy: bool
+    max_gain: float = 0.0
+    max_drawdown: float = 0.0
+    bars_elapsed: int = 0
+
+
+def _date_part(time_str: str) -> str:
+    return str(time_str or "").strip()[:10].replace("/", "-")
+
+
+def collect_bsp_quality_samples_for_code(
+    *,
+    code: str,
+    begin_time: str,
+    end_time: Optional[str],
+    target_is_buy: bool,
+    target_bsp_types: Set[str],
+    build_chan_fn: Callable[[str, str, Optional[str]], object],
+    feature_builder: FeatureBuilder,
+    decision_delay_bars: int = 0,
+    horizon_bars: int = 24,
+    take_profit: float = 0.05,
+    stop_loss: float = 0.03,
+    enforce_t1: bool = True,
+) -> Tuple[str, List[SignalSample]]:
+    """Collect point-in-time Triple-Barrier trade quality samples for confirmed BSPs.
+
+    Entry price is the tradable close price at `decision_time` (when the BSP first
+    becomes visible and confirmed), never the hindsight peak/trough `bi_end_time`.
+    For A-share buy signals with `enforce_t1=True`, exits cannot execute on the
+    same calendar date as `decision_time`.
+
+    Label semantics:
+    - Buy (`target_is_buy=True`): 1 if price reaches `+take_profit` before `-stop_loss`
+      within `horizon_bars` (from T+1 onward), else 0.
+    - Sell (`target_is_buy=False`): 1 if price drops by `take_profit` before rallying
+      by `stop_loss` within `horizon_bars`, else 0.
+    """
+    if decision_delay_bars < 0:
+        raise ValueError("decision_delay_bars 不能小于 0")
+    if horizon_bars <= 0:
+        raise ValueError("horizon_bars 必须大于 0")
+    if take_profit <= 0 or stop_loss <= 0:
+        raise ValueError("take_profit 和 stop_loss 必须大于 0")
+
+    parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
+    chan = build_chan_fn(code, begin_time, end_time)
+    signal_side = "buy" if target_is_buy else "sell"
+    seen_keys = set()
+    pending_by_key: Dict[Tuple[str, str, str, str, str], PendingQualitySample] = {}
+    samples: List[SignalSample] = []
+
+    for snapshot in chan.step_load():
+        level_chan = snapshot[MODEL_LV_IDX]
+        child_level_chan = snapshot[CHILD_LV_IDX]
+        final_klus = list(level_chan.klu_iter())
+        if not final_klus:
+            continue
+        decision_klu = final_klus[-1]
+        decision_klu_idx = int(decision_klu.idx)
+        decision_time = ctime_to_str(decision_klu.time)
+        current_date = _date_part(decision_time)
+        bar_high = float(decision_klu.high)
+        bar_low = float(decision_klu.low)
+        bar_close = float(decision_klu.close)
+
+        # 1. Update open quality tracking windows using the newly arrived bar.
+        closed_keys: List[Tuple[str, str, str, str, str]] = []
+        for pending_key, pending in pending_by_key.items():
+            if decision_klu_idx <= pending.decision_klu_idx:
+                continue
+            pending.bars_elapsed = decision_klu_idx - pending.decision_klu_idx
+            entry_p = pending.entry_price
+            if entry_p <= 0:
+                closed_keys.append(pending_key)
+                continue
+
+            if pending.target_is_buy:
+                bar_gain = (bar_high - entry_p) / entry_p
+                bar_dd = (bar_low - entry_p) / entry_p
+                close_ret = (bar_close - entry_p) / entry_p
+            else:
+                bar_gain = (entry_p - bar_low) / entry_p
+                bar_dd = (entry_p - bar_high) / entry_p
+                close_ret = (entry_p - bar_close) / entry_p
+
+            pending.max_gain = max(pending.max_gain, bar_gain)
+            pending.max_drawdown = min(pending.max_drawdown, bar_dd)
+
+            can_exit = (not enforce_t1) or (not pending.target_is_buy) or (current_date > pending.decision_date)
+            hit_tp = can_exit and bar_gain >= take_profit
+            hit_sl = can_exit and bar_dd <= -stop_loss
+
+            exit_reason: Optional[str] = None
+            label: Optional[int] = None
+            realized_ret: Optional[float] = None
+
+            if hit_sl and hit_tp:
+                # Conservative tie-breaking: assume stop-loss triggers first inside same bar.
+                exit_reason = "quality_stop_loss_ambiguous"
+                label = 0
+                realized_ret = -stop_loss
+            elif hit_sl:
+                exit_reason = "quality_stop_loss"
+                label = 0
+                realized_ret = -stop_loss
+            elif hit_tp:
+                exit_reason = "quality_take_profit"
+                label = 1
+                realized_ret = take_profit
+            elif pending.bars_elapsed >= horizon_bars and can_exit:
+                exit_reason = "quality_horizon_timeout"
+                label = 0
+                realized_ret = close_ret
+
+            if label is not None:
+                sample = pending.sample
+                sample.label = label
+                sample.realized_return = float(realized_ret)
+                sample.forward_return = float(close_ret)
+                sample.max_gain = float(pending.max_gain)
+                sample.max_drawdown = float(pending.max_drawdown)
+                sample.exit_reason = exit_reason
+                sample.label_mode = "point_in_time_quality"
+                sample.label_source = "as_of_replay_triple_barrier"
+                setattr(sample, "label_task", "bsp_quality")
+                setattr(sample, "window_close_time", decision_time)
+                setattr(sample, "window_close_reason", exit_reason)
+                setattr(sample, "horizon_bars", horizon_bars)
+                setattr(sample, "take_profit", take_profit)
+                setattr(sample, "stop_loss", stop_loss)
+                samples.append(sample)
+                closed_keys.append(pending_key)
+
+        for pending_key in closed_keys:
+            pending_by_key.pop(pending_key, None)
+
+        # 2. Register newly visible confirmed target BSPs at decision_time.
+        pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
+        sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
+        current_target_bsp_by_key = target_bsp_by_key(
+            code=code,
+            signal_side=signal_side,
+            sorted_bsp_list=sorted_bsp_list,
+            target_is_buy=target_is_buy,
+            target_bsp_types=target_bsp_types,
+        )
+
+        # Skip illiquid / one-word limit bars where execution at decision_time is impossible.
+        is_flat_limit_bar = (
+            abs(bar_high - bar_low) <= 1e-8
+            and len(final_klus) >= 2
+            and abs(bar_close - float(final_klus[-2].close)) / max(float(final_klus[-2].close), 1e-7) >= 0.095
+        )
+        if is_flat_limit_bar or bar_close <= 0:
+            continue
+
+        for bi in level_chan.bi_list:
+            if not bi.is_sure:
+                continue
+            if target_is_buy and not bi.is_down():
+                continue
+            if not target_is_buy and not bi.is_up():
+                continue
+
+            entry_klu = bi.get_end_klu()
+            entry_klu_idx = int(entry_klu.idx)
+            if decision_klu_idx - entry_klu_idx < decision_delay_bars:
+                continue
+
+            key = sample_key(code, signal_side, bi)
+            if key in seen_keys:
+                continue
+            bsp = current_target_bsp_by_key.get(key)
+            if bsp is None:
+                continue
+
+            pos = pos_by_idx.get(entry_klu_idx)
+            if pos is None:
+                continue
+
+            feature = _call_feature_builder(
+                feature_builder,
+                final_klus=final_klus,
+                pos=pos,
+                bi=bi,
+                target_is_buy=target_is_buy,
+                sorted_bsp_list=sorted_bsp_list,
+                parent_context=pick_parent_context(parent_dates, parent_context_by_date, entry_klu),
+                child_level_chan=child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=decision_time,
+            )
+
+            sample = SignalSample(
+                code=code,
+                bsp_klu_idx=int(bsp.klu.idx),
+                open_klu_idx=decision_klu_idx,
+                open_time=decision_time,
+                entry_price=bar_close,
+                feature=feature,
+                label=None,
+                signal_time=ctime_to_str(entry_klu.time),
+                decision_time=decision_time,
+                bi_begin_time=ctime_to_str(bi.get_begin_klu().time),
+                bi_end_time=ctime_to_str(entry_klu.time),
+                bi_direction=bi_direction_text(bi),
+                label_mode="point_in_time_quality",
+                label_source="as_of_replay_triple_barrier",
+            )
+            setattr(sample, "first_seen_bsp_types", type_text(bsp_type_set(bsp)))
+            setattr(sample, "first_seen_bsp_side", signal_side)
+            setattr(sample, "label_task", "bsp_quality")
+            pending_by_key[key] = PendingQualitySample(
+                sample=sample,
+                sample_key=key,
+                decision_klu_idx=decision_klu_idx,
+                decision_date=current_date,
+                entry_price=bar_close,
+                target_is_buy=target_is_buy,
+            )
             seen_keys.add(key)
 
     return code, samples
@@ -511,14 +788,18 @@ def collect_bsp_stability_samples_for_code(
             if pos is None:
                 continue
 
-            feature = feature_builder(
-                final_klus,
-                pos,
-                bi,
-                target_is_buy,
-                sorted_bsp_list,
-                pick_parent_context(parent_dates, parent_context_by_date, entry_klu),
-                child_level_chan,
+            feature = _call_feature_builder(
+                feature_builder,
+                final_klus=final_klus,
+                pos=pos,
+                bi=bi,
+                target_is_buy=target_is_buy,
+                sorted_bsp_list=sorted_bsp_list,
+                parent_context=pick_parent_context(parent_dates, parent_context_by_date, entry_klu),
+                child_level_chan=child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=decision_time,
             )
 
             sample = SignalSample(
@@ -551,6 +832,240 @@ def collect_bsp_stability_samples_for_code(
                 last_match_bi_begin_time=ctime_to_str(bi.get_begin_klu().time),
                 last_match_bi_end_time=ctime_to_str(entry_klu.time),
                 last_match_bsp_types=type_text(bsp_type_set(bsp)),
+            )
+            seen_keys.add(key)
+
+    return code, samples
+
+
+@dataclass
+class PendingQualitySample:
+    sample: SignalSample
+    sample_key: Tuple[str, str, str, str, str]
+    decision_klu_idx: int
+    decision_date: str
+    entry_price: float
+    target_is_buy: bool
+    max_gain: float = 0.0
+    max_drawdown: float = 0.0
+    bars_elapsed: int = 0
+
+
+def _date_part(time_str: str) -> str:
+    return str(time_str or "").strip()[:10].replace("/", "-")
+
+
+def collect_bsp_quality_samples_for_code(
+    *,
+    code: str,
+    begin_time: str,
+    end_time: Optional[str],
+    target_is_buy: bool,
+    target_bsp_types: Set[str],
+    build_chan_fn: Callable[[str, str, Optional[str]], object],
+    feature_builder: FeatureBuilder,
+    decision_delay_bars: int = 0,
+    horizon_bars: int = 24,
+    take_profit: float = 0.05,
+    stop_loss: float = 0.03,
+    enforce_t1: bool = True,
+) -> Tuple[str, List[SignalSample]]:
+    """Collect point-in-time Triple-Barrier trade quality samples for confirmed BSPs.
+
+    Entry price is the tradable close price at `decision_time` (when the BSP first
+    becomes visible and confirmed), never the hindsight peak/trough `bi_end_time`.
+    For A-share buy signals with `enforce_t1=True`, exits cannot execute on the
+    same calendar date as `decision_time`.
+
+    Label semantics:
+    - Buy (`target_is_buy=True`): 1 if price reaches `+take_profit` before `-stop_loss`
+      within `horizon_bars` (from T+1 onward), else 0.
+    - Sell (`target_is_buy=False`): 1 if price drops by `take_profit` before rallying
+      by `stop_loss` within `horizon_bars`, else 0.
+    """
+    if decision_delay_bars < 0:
+        raise ValueError("decision_delay_bars 不能小于 0")
+    if horizon_bars <= 0:
+        raise ValueError("horizon_bars 必须大于 0")
+    if take_profit <= 0 or stop_loss <= 0:
+        raise ValueError("take_profit 和 stop_loss 必须大于 0")
+
+    parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
+    chan = build_chan_fn(code, begin_time, end_time)
+    signal_side = "buy" if target_is_buy else "sell"
+    seen_keys = set()
+    pending_by_key: Dict[Tuple[str, str, str, str, str], PendingQualitySample] = {}
+    samples: List[SignalSample] = []
+
+    for snapshot in chan.step_load():
+        level_chan = snapshot[MODEL_LV_IDX]
+        child_level_chan = snapshot[CHILD_LV_IDX]
+        final_klus = list(level_chan.klu_iter())
+        if not final_klus:
+            continue
+        decision_klu = final_klus[-1]
+        decision_klu_idx = int(decision_klu.idx)
+        decision_time = ctime_to_str(decision_klu.time)
+        current_date = _date_part(decision_time)
+        bar_high = float(decision_klu.high)
+        bar_low = float(decision_klu.low)
+        bar_close = float(decision_klu.close)
+
+        # 1. Update open quality tracking windows using the newly arrived bar.
+        closed_keys: List[Tuple[str, str, str, str, str]] = []
+        for pending_key, pending in pending_by_key.items():
+            if decision_klu_idx <= pending.decision_klu_idx:
+                continue
+            pending.bars_elapsed = decision_klu_idx - pending.decision_klu_idx
+            entry_p = pending.entry_price
+            if entry_p <= 0:
+                closed_keys.append(pending_key)
+                continue
+
+            if pending.target_is_buy:
+                bar_gain = (bar_high - entry_p) / entry_p
+                bar_dd = (bar_low - entry_p) / entry_p
+                close_ret = (bar_close - entry_p) / entry_p
+            else:
+                bar_gain = (entry_p - bar_low) / entry_p
+                bar_dd = (entry_p - bar_high) / entry_p
+                close_ret = (entry_p - bar_close) / entry_p
+
+            pending.max_gain = max(pending.max_gain, bar_gain)
+            pending.max_drawdown = min(pending.max_drawdown, bar_dd)
+
+            can_exit = (not enforce_t1) or (not pending.target_is_buy) or (current_date > pending.decision_date)
+            hit_tp = can_exit and bar_gain >= take_profit
+            hit_sl = can_exit and bar_dd <= -stop_loss
+
+            exit_reason: Optional[str] = None
+            label: Optional[int] = None
+            realized_ret: Optional[float] = None
+
+            if hit_sl and hit_tp:
+                # Conservative tie-breaking: assume stop-loss triggers first inside same bar.
+                exit_reason = "quality_stop_loss_ambiguous"
+                label = 0
+                realized_ret = -stop_loss
+            elif hit_sl:
+                exit_reason = "quality_stop_loss"
+                label = 0
+                realized_ret = -stop_loss
+            elif hit_tp:
+                exit_reason = "quality_take_profit"
+                label = 1
+                realized_ret = take_profit
+            elif pending.bars_elapsed >= horizon_bars and can_exit:
+                exit_reason = "quality_horizon_timeout"
+                label = 0
+                realized_ret = close_ret
+
+            if label is not None:
+                sample = pending.sample
+                sample.label = label
+                sample.realized_return = float(realized_ret)
+                sample.forward_return = float(close_ret)
+                sample.max_gain = float(pending.max_gain)
+                sample.max_drawdown = float(pending.max_drawdown)
+                sample.exit_reason = exit_reason
+                sample.label_mode = "point_in_time_quality"
+                sample.label_source = "as_of_replay_triple_barrier"
+                setattr(sample, "label_task", "bsp_quality")
+                setattr(sample, "window_close_time", decision_time)
+                setattr(sample, "window_close_reason", exit_reason)
+                setattr(sample, "horizon_bars", horizon_bars)
+                setattr(sample, "take_profit", take_profit)
+                setattr(sample, "stop_loss", stop_loss)
+                samples.append(sample)
+                closed_keys.append(pending_key)
+
+        for pending_key in closed_keys:
+            pending_by_key.pop(pending_key, None)
+
+        # 2. Register newly visible confirmed target BSPs at decision_time.
+        pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
+        sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
+        current_target_bsp_by_key = target_bsp_by_key(
+            code=code,
+            signal_side=signal_side,
+            sorted_bsp_list=sorted_bsp_list,
+            target_is_buy=target_is_buy,
+            target_bsp_types=target_bsp_types,
+        )
+
+        # Skip illiquid / one-word limit bars where execution at decision_time is impossible.
+        is_flat_limit_bar = (
+            abs(bar_high - bar_low) <= 1e-8
+            and len(final_klus) >= 2
+            and abs(bar_close - float(final_klus[-2].close)) / max(float(final_klus[-2].close), 1e-7) >= 0.095
+        )
+        if is_flat_limit_bar or bar_close <= 0:
+            continue
+
+        for bi in level_chan.bi_list:
+            if not bi.is_sure:
+                continue
+            if target_is_buy and not bi.is_down():
+                continue
+            if not target_is_buy and not bi.is_up():
+                continue
+
+            entry_klu = bi.get_end_klu()
+            entry_klu_idx = int(entry_klu.idx)
+            if decision_klu_idx - entry_klu_idx < decision_delay_bars:
+                continue
+
+            key = sample_key(code, signal_side, bi)
+            if key in seen_keys:
+                continue
+            bsp = current_target_bsp_by_key.get(key)
+            if bsp is None:
+                continue
+
+            pos = pos_by_idx.get(entry_klu_idx)
+            if pos is None:
+                continue
+
+            feature = _call_feature_builder(
+                feature_builder,
+                final_klus=final_klus,
+                pos=pos,
+                bi=bi,
+                target_is_buy=target_is_buy,
+                sorted_bsp_list=sorted_bsp_list,
+                parent_context=pick_parent_context(parent_dates, parent_context_by_date, entry_klu),
+                child_level_chan=child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=decision_time,
+            )
+
+            sample = SignalSample(
+                code=code,
+                bsp_klu_idx=int(bsp.klu.idx),
+                open_klu_idx=decision_klu_idx,
+                open_time=decision_time,
+                entry_price=bar_close,
+                feature=feature,
+                label=None,
+                signal_time=ctime_to_str(entry_klu.time),
+                decision_time=decision_time,
+                bi_begin_time=ctime_to_str(bi.get_begin_klu().time),
+                bi_end_time=ctime_to_str(entry_klu.time),
+                bi_direction=bi_direction_text(bi),
+                label_mode="point_in_time_quality",
+                label_source="as_of_replay_triple_barrier",
+            )
+            setattr(sample, "first_seen_bsp_types", type_text(bsp_type_set(bsp)))
+            setattr(sample, "first_seen_bsp_side", signal_side)
+            setattr(sample, "label_task", "bsp_quality")
+            pending_by_key[key] = PendingQualitySample(
+                sample=sample,
+                sample_key=key,
+                decision_klu_idx=decision_klu_idx,
+                decision_date=current_date,
+                entry_price=bar_close,
+                target_is_buy=target_is_buy,
             )
             seen_keys.add(key)
 

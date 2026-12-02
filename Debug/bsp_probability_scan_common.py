@@ -170,6 +170,10 @@ def build_scan_feature(
     sorted_bsp_list: List,
     parent_context,
     child_level_chan,
+    *,
+    level_chan=None,
+    code: Optional[str] = None,
+    decision_time: Optional[str] = None,
 ) -> Dict[str, float]:
     previous_bsp = latest_previous_bsp(sorted_bsp_list, bi.idx)
     base_model_name = config_base_model_name(config)
@@ -182,6 +186,9 @@ def build_scan_feature(
             previous_bsp,
             parent_context,
             child_level_chan,
+            level_chan=level_chan,
+            code=code,
+            decision_time=decision_time,
         )
     if base_model_name == "demo9":
         from Debug.strategy_demo9 import latest_previous_first_bsp, second_bi_feature
@@ -196,7 +203,10 @@ def build_scan_feature(
             previous_first_bsp,
             parent_context,
             child_level_chan,
-    )
+            level_chan=level_chan,
+            code=code,
+            decision_time=decision_time,
+        )
     raise ValueError(f"不支持的模型扫描配置：{config.model_name}")
 
 
@@ -219,6 +229,7 @@ def score_candidate_row(
     model,
     feature_meta: Dict[str, int],
     model_dir: str,
+    level_chan=None,
 ) -> Optional[Dict]:
     target_is_buy = signal_side == "buy"
     entry_klu = bi.get_end_klu()
@@ -238,6 +249,9 @@ def score_candidate_row(
         sorted_bsp_list,
         parent_context,
         child_level_chan,
+        level_chan=level_chan,
+        code=code,
+        decision_time=decision_time or ctime_to_str(entry_klu.time),
     )
     probability = predict_probability(model, feature_meta, feature)
     feature_snapshot = {
@@ -337,6 +351,7 @@ def score_chan_candidates(
                 model=model,
                 feature_meta=feature_meta,
                 model_dir=model_dir,
+                level_chan=level_chan,
             )
             if row is not None:
                 rows.append(row)

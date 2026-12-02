@@ -17,8 +17,9 @@ from Debug.strategy_demo7 import (
 from Debug.strategy_demo8 import confirmed_bi_feature, latest_previous_bsp
 from Debug.strategy_demo9 import build_second_chan, latest_previous_first_bsp, second_bi_feature
 
-from .bsp_probability import MODEL_GROUPS, _predict_probabilities
+from .bsp_probability import MODEL_GROUPS, _format_attribution_summary, _predict_probabilities
 from .bsp_signal_identity import build_signal_key
+from .stability_model_registry import DEFAULT_STABILITY_MODEL_REGISTRY
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -132,6 +133,8 @@ def _build_stability_feature(
     parent_dates,
     parent_context_by_date,
     child_level_chan,
+    level_chan=None,
+    decision_time: Optional[str] = None,
 ) -> tuple[Optional[Dict[str, float]], Optional[str]]:
     entry_klu = bi.get_end_klu()
     pos = pos_by_idx.get(int(entry_klu.idx))
@@ -147,6 +150,9 @@ def _build_stability_feature(
                 latest_previous_bsp(sorted_bsp_list, bi.idx),
                 _parent_context(parent_dates, parent_context_by_date, entry_klu),
                 child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=decision_time or entry_klu.time.to_str(),
             )
         else:
             feature = second_bi_feature(
@@ -158,6 +164,9 @@ def _build_stability_feature(
                 latest_previous_first_bsp(sorted_bsp_list, bi.idx, target_is_buy),
                 _parent_context(parent_dates, parent_context_by_date, entry_klu),
                 child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=decision_time or entry_klu.time.to_str(),
             )
         return feature, None
     except Exception as exc:
@@ -176,10 +185,25 @@ def _apply_batch_probabilities(
         probabilities, model_dir, _descriptor = _predict_probabilities(
             code, label_group, signal_side, features
         )
-        for (marker, _feature), probability in zip(items, probabilities):
+        quality_pred = DEFAULT_STABILITY_MODEL_REGISTRY.predict_quality(
+            code, label_group, signal_side, features
+        )
+        quality_probs = quality_pred.probabilities if quality_pred is not None else [None] * len(items)
+        for (marker, feature), probability, quality_prob in zip(items, probabilities, quality_probs):
             marker["probability"] = probability
             marker["stabilityProbability"] = probability
             marker["modelDir"] = model_dir
+            if quality_prob is not None:
+                marker["qualityProbability"] = quality_prob
+                marker["compositeScore"] = float(probability) * float(quality_prob)
+            attributions = DEFAULT_STABILITY_MODEL_REGISTRY.explain(
+                code, label_group, signal_side, feature, top_k=3
+            )
+            if attributions is not None:
+                marker["attributions"] = attributions
+                attr_tip = _format_attribution_summary(attributions)
+                if attr_tip and attr_tip not in str(marker.get("tooltip") or ""):
+                    marker["tooltip"] = f"{marker.get('tooltip', '')}{attr_tip}"
 
 
 def _scan_group(
@@ -221,6 +245,7 @@ def _scan_group(
                     continue
                 if visible_to is not None and marker_time > visible_to:
                     continue
+                decision_time_str = ctime_to_str(final_klus[-1].time) if final_klus else None
                 feature, score_error = _build_stability_feature(
                     code=code,
                     label_group=label_group,
@@ -233,6 +258,8 @@ def _scan_group(
                     parent_dates=parent_dates,
                     parent_context_by_date=parent_context_by_date,
                     child_level_chan=child_level_chan,
+                    level_chan=level_chan,
+                    decision_time=decision_time_str,
                 )
                 marker = _marker_payload(
                     code=code,

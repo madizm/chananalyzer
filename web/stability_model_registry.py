@@ -11,9 +11,11 @@ from typing import Any
 from Common.ModelUniverse import (
     EQUITY_UNIVERSE,
     MODEL_DIRECTORIES,
+    QUALITY_MODEL_DIRECTORIES,
     TRACKED_INDEX_INDUSTRY,
     TRACKED_INDEX_UNIVERSE,
 )
+from Debug.bsp_model_core import explain_single_prediction
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -52,6 +54,10 @@ class StabilityModelDescriptor:
     average_precision: float | None
     positive_rate: float | None
     quality_status: str
+    brier_score: float | None = None
+    ece: float | None = None
+    model_type: str | None = None
+    calibration: str | None = None
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -66,6 +72,10 @@ class StabilityModelDescriptor:
             "averagePrecision": self.average_precision,
             "positiveRate": self.positive_rate,
             "qualityStatus": self.quality_status,
+            "brierScore": self.brier_score,
+            "ece": self.ece,
+            "modelType": self.model_type,
+            "calibration": self.calibration,
         }
 
 
@@ -80,6 +90,8 @@ class _LoadedModel:
     estimator: Any
     feature_meta: dict[str, int]
     descriptor: StabilityModelDescriptor
+    feature_baseline: dict[str, float] | None = None
+    top_features: tuple[str, ...] = ()
 
 
 def _normalized_code(code: str) -> str:
@@ -100,6 +112,7 @@ class StabilityModelRegistry:
         self.root_dir = Path(root_dir)
         self.db_path = Path(db_path)
         self._model_cache: dict[tuple[str, str, str], _LoadedModel] = {}
+        self._quality_model_cache: dict[tuple[str, str, str], _LoadedModel | None] = {}
 
     def instrument_profile(self, code: str) -> InstrumentProfile:
         normalized = _normalized_code(code)
@@ -162,6 +175,139 @@ class StabilityModelRegistry:
         except (IndexError, TypeError, ValueError) as exc:
             raise ValueError("模型 predict_proba 输出不是二分类概率") from exc
         return StabilityPrediction(probabilities=probabilities, model=loaded.descriptor)
+
+    def explain(
+        self,
+        code: str,
+        label_group: str,
+        signal_side: str,
+        feature: dict[str, float],
+        *,
+        top_k: int = 3,
+    ) -> dict[str, list[dict[str, Any]]] | None:
+        profile = self.instrument_profile(code)
+        loaded = self._load_model(profile.universe, label_group, signal_side)
+        if not loaded.feature_baseline:
+            return None
+        candidate_features = loaded.top_features or tuple(sorted(loaded.feature_meta)[:25])
+        return explain_single_prediction(
+            loaded.estimator,
+            loaded.feature_meta,
+            feature,
+            loaded.feature_baseline,
+            candidate_features=candidate_features,
+            top_k=top_k,
+        )
+
+    def predict_quality(
+        self,
+        code: str,
+        label_group: str,
+        signal_side: str,
+        features: list[dict[str, float]],
+    ) -> StabilityPrediction | None:
+        """Predict optional Triple-Barrier trade quality probability if trained model exists."""
+        profile = self.instrument_profile(code)
+        loaded = self._load_quality_model(profile.universe, label_group, signal_side)
+        if loaded is None:
+            return None
+        rows = [self._feature_row(feature, loaded.feature_meta) for feature in features]
+        raw_probabilities = list(loaded.estimator.predict_proba(rows))
+        if len(raw_probabilities) != len(rows):
+            return None
+        classes = list(getattr(loaded.estimator, "classes_", []))
+        positive_index = classes.index(1) if 1 in classes else 1
+        probabilities = [float(item[positive_index]) for item in raw_probabilities]
+        return StabilityPrediction(probabilities=probabilities, model=loaded.descriptor)
+
+    def _load_quality_model(
+        self,
+        universe: str,
+        label_group: str,
+        signal_side: str,
+    ) -> _LoadedModel | None:
+        cache_key = (universe, label_group, signal_side)
+        if cache_key in self._quality_model_cache:
+            return self._quality_model_cache[cache_key]
+
+        directory_name = QUALITY_MODEL_DIRECTORIES.get(universe, {}).get((label_group, signal_side))
+        if not directory_name:
+            self._quality_model_cache[cache_key] = None
+            return None
+        model_dir = self.root_dir / "Debug" / "model_output" / directory_name
+        if not (model_dir / "model.pkl").exists() or not (model_dir / "feature.meta.json").exists():
+            self._quality_model_cache[cache_key] = None
+            return None
+        try:
+            with (model_dir / "model.pkl").open("rb") as fid:
+                estimator = pickle.load(fid)
+            with (model_dir / "feature.meta.json").open("r", encoding="utf-8") as fid:
+                feature_meta = {str(k): int(v) for k, v in json.load(fid).items()}
+            metrics = {}
+            if (model_dir / "metrics.json").exists():
+                with (model_dir / "metrics.json").open("r", encoding="utf-8") as fid:
+                    metrics = json.load(fid)
+            run_config = metrics.get("run_config") or {}
+            test_auc = self._optional_float(metrics.get("test_auc"))
+            descriptor = StabilityModelDescriptor(
+                universe=universe,
+                label_group=label_group,
+                signal_side=signal_side,
+                model_dir=str(model_dir.relative_to(self.root_dir)),
+                stability_bars=int(run_config.get("quality_horizon_bars") or 24),
+                code_count=int(run_config.get("code_count") or 0),
+                data_end=str(run_config.get("end_time") or ""),
+                test_auc=test_auc,
+                average_precision=self._optional_float(metrics.get("test_average_precision")),
+                positive_rate=self._optional_float(metrics.get("test_positive_rate")),
+                quality_status=self._quality_status(test_auc),
+                brier_score=self._optional_float(metrics.get("test_brier_score")),
+                ece=self._optional_float(metrics.get("test_ece")),
+                model_type=str(metrics.get("model_type") or (run_config.get("model") or {}).get("model_type") or "") or None,
+                calibration=str(metrics.get("calibration") or (run_config.get("model") or {}).get("calibration") or "") or None,
+            )
+            loaded = _LoadedModel(
+                estimator=estimator,
+                feature_meta=feature_meta,
+                descriptor=descriptor,
+                feature_baseline=self._load_optional_baseline(model_dir),
+                top_features=self._load_optional_top_features(model_dir, feature_meta),
+            )
+        except Exception:
+            loaded = None
+        self._quality_model_cache[cache_key] = loaded
+        return loaded
+
+    @staticmethod
+    def _load_optional_baseline(model_dir: Path) -> dict[str, float] | None:
+        path = model_dir / "feature_baseline.json"
+        if not path.exists():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return {str(k): float(v) for k, v in raw.items()}
+        except Exception:
+            return None
+
+    @staticmethod
+    def _load_optional_top_features(
+        model_dir: Path,
+        feature_meta: dict[str, int],
+        limit: int = 25,
+    ) -> tuple[str, ...]:
+        path = model_dir / "feature_importance.json"
+        if not path.exists():
+            return ()
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            picked = [
+                str(row["feature"])
+                for row in rows
+                if isinstance(row, dict) and str(row.get("feature", "")) in feature_meta
+            ]
+            return tuple(picked[:limit])
+        except Exception:
+            return ()
 
     def describe_model(
         self,
@@ -228,6 +374,7 @@ class StabilityModelRegistry:
 
         test_auc = self._optional_float(metrics.get("test_auc"))
         average_precision = self._optional_float(metrics.get("test_average_precision"))
+        model_cfg = run_config.get("model") or {}
         descriptor = StabilityModelDescriptor(
             universe=universe,
             label_group=label_group,
@@ -240,11 +387,17 @@ class StabilityModelRegistry:
             average_precision=average_precision,
             positive_rate=self._optional_float(metrics.get("test_positive_rate")),
             quality_status=self._quality_status(test_auc),
+            brier_score=self._optional_float(metrics.get("test_brier_score")),
+            ece=self._optional_float(metrics.get("test_ece")),
+            model_type=str(metrics.get("model_type") or model_cfg.get("model_type") or model_cfg.get("type") or "") or None,
+            calibration=str(metrics.get("calibration") or model_cfg.get("calibration") or "") or None,
         )
         loaded = _LoadedModel(
             estimator=estimator,
             feature_meta=normalized_feature_meta,
             descriptor=descriptor,
+            feature_baseline=self._load_optional_baseline(model_dir),
+            top_features=self._load_optional_top_features(model_dir, normalized_feature_meta),
         )
         self._model_cache[cache_key] = loaded
         return loaded
