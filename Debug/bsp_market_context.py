@@ -80,6 +80,10 @@ MARKET_CONTEXT_FEATURE_NAMES: Tuple[str, ...] = (
     "ind_vs_mkt_short",
     "ind_vs_mkt_pos",
     "ind_vs_mkt_vol_short",
+    # Sector cross-sectional percentile ranks within all industries (T-1, 0..1)
+    "ind_price_short_rank",
+    "ind_price_pos_rank",
+    "ind_vol_short_rank",
     # Stock RPS relative strength (T-1)
     "rps5",
     "rps20",
@@ -102,6 +106,7 @@ class MarketContextStore:
         self._code_to_ind: Dict[str, str] = {}
         self._breadth_dates: List[str] = []
         self._breadth_map: Dict[Tuple[str, str, str], Tuple[float, ...]] = {}
+        self._breadth_rank_map: Dict[Tuple[str, str, str], Tuple[float, float]] = {}
         self._market_map: Dict[Tuple[str, str], Tuple[float, ...]] = {}
         self._rps_dates: List[str] = []
         self._rps_map: Dict[Tuple[str, str], Tuple[float, ...]] = {}
@@ -120,6 +125,7 @@ class MarketContextStore:
         code_to_ind: Dict[str, str] = {}
         breadth_dates_set = set()
         breadth_map: Dict[Tuple[str, str, str], Tuple[float, ...]] = {}
+        sector_rows_by_day_metric: Dict[Tuple[str, str], List[Tuple[str, float, float]]] = {}
         market_acc: Dict[Tuple[str, str], List[Tuple[float, float, float, float]]] = {}
         rps_dates_set = set()
         rps_map: Dict[Tuple[str, str], Tuple[float, ...]] = {}
@@ -163,6 +169,9 @@ class MarketContextStore:
                             market_acc.setdefault((d, str(metric)), []).append(
                                 (float(s), float(m), float(l), float(pos))
                             )
+                            sector_rows_by_day_metric.setdefault((d, str(metric)), []).append(
+                                (str(sector), float(s), float(pos))
+                            )
 
                 if "stock_rps_daily" in tables:
                     for date, code, r5, r20, r50, r120, r250, nh, sel in cur.execute(
@@ -197,9 +206,28 @@ class MarketContextStore:
                 float((arr[:, 0] > 75.0).mean()),
             )
 
+        breadth_rank_map: Dict[Tuple[str, str, str], Tuple[float, float]] = {}
+        for (d, metric), sec_rows in sector_rows_by_day_metric.items():
+            n_sec = len(sec_rows)
+            if n_sec <= 1:
+                for sec, _, _ in sec_rows:
+                    breadth_rank_map[(d, sec, metric)] = (0.5, 0.5)
+                continue
+            s_order = sorted(range(n_sec), key=lambda idx: sec_rows[idx][1])
+            p_order = sorted(range(n_sec), key=lambda idx: sec_rows[idx][2])
+            s_ranks = [0.0] * n_sec
+            p_ranks = [0.0] * n_sec
+            for r_pos, orig_i in enumerate(s_order):
+                s_ranks[orig_i] = r_pos / (n_sec - 1)
+            for r_pos, orig_i in enumerate(p_order):
+                p_ranks[orig_i] = r_pos / (n_sec - 1)
+            for orig_i, (sec, _, _) in enumerate(sec_rows):
+                breadth_rank_map[(d, sec, metric)] = (s_ranks[orig_i], p_ranks[orig_i])
+
         self._code_to_ind = code_to_ind
         self._breadth_dates = sorted(breadth_dates_set)
         self._breadth_map = breadth_map
+        self._breadth_rank_map = breadth_rank_map
         self._market_map = market_map
         self._rps_dates = sorted(rps_dates_set)
         self._rps_map = rps_map
@@ -250,6 +278,10 @@ class MarketContextStore:
                         if mp is not None:
                             feat["ind_vs_mkt_short"] = ip[0] - mp[0]
                             feat["ind_vs_mkt_pos"] = ip[3] - mp[3]
+                        pr = self._breadth_rank_map.get((t1_date, ind, "price"))
+                        if pr is not None:
+                            feat["ind_price_short_rank"] = pr[0]
+                            feat["ind_price_pos_rank"] = pr[1]
 
                     iv = self._breadth_map.get((t1_date, ind, "volume"))
                     if iv is not None:
@@ -259,6 +291,9 @@ class MarketContextStore:
                         feat["ind_vol_pos"] = iv[3]
                         if mv is not None:
                             feat["ind_vs_mkt_vol_short"] = iv[0] - mv[0]
+                        vr = self._breadth_rank_map.get((t1_date, ind, "volume"))
+                        if vr is not None:
+                            feat["ind_vol_short_rank"] = vr[0]
 
         if self._rps_dates:
             r_idx = bisect_left(self._rps_dates, day_str) - 1
@@ -427,3 +462,147 @@ def extract_normalized_chan_features(
                 pass
 
     return feat
+
+
+def compute_atr_pct(klus: List[Any], pos: int, period: int = 14) -> Optional[float]:
+    """Compute causal ATR(period) / close at index `pos` with zero look-ahead."""
+    if not klus or pos < 0 or pos >= len(klus):
+        return None
+    cur_close = float(klus[pos].close)
+    if cur_close <= 1e-12:
+        return None
+    start = max(0, pos - period + 1)
+    tr_values: List[float] = []
+    for idx in range(start, pos + 1):
+        bar = klus[idx]
+        high = float(bar.high)
+        low = float(bar.low)
+        if idx > 0:
+            prev_close = float(klus[idx - 1].close)
+            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        else:
+            tr = high - low
+        tr_values.append(max(tr, 0.0))
+    if not tr_values:
+        return None
+    atr = sum(tr_values) / len(tr_values)
+    return atr / cur_close
+
+
+def extract_atr_normalized_features(
+    klus: List[Any],
+    pos: int,
+    bi: Any,
+    period: int = 14,
+) -> Dict[str, float]:
+    """Volatility-normalized Chan features comparable across low-vol blue chips and high-vol small caps."""
+    atr_pct = compute_atr_pct(klus, pos, period=period)
+    if atr_pct is None or atr_pct <= 1e-7:
+        return {
+            "entry_atr_14_pct": math.nan,
+            "bi_amp_in_atr": math.nan,
+            "entry_ret_in_atr": math.nan,
+        }
+    entry_klu = klus[pos]
+    begin_val = max(abs(float(bi.get_begin_val())), 1e-7)
+    bi_amp_pct = _safe_div(float(bi.amp()), begin_val)
+    entry_ret = _safe_div(
+        float(entry_klu.close) - float(entry_klu.open),
+        max(abs(float(entry_klu.open)), 1e-7),
+    )
+    return {
+        "entry_atr_14_pct": float(atr_pct),
+        "bi_amp_in_atr": float(bi_amp_pct / atr_pct),
+        "entry_ret_in_atr": float(entry_ret / atr_pct),
+    }
+
+
+DEFAULT_BENCHMARK_CODE = "000300.SH"
+
+
+def _norm_bar_time(time_str: Any) -> str:
+    text = str(time_str or "").strip().replace("-", "/")
+    return text[:16]
+
+
+class BenchmarkBarStore:
+    """In-memory cached benchmark 30M bar reader for excess-return Triple-Barrier labeling."""
+
+    def __init__(
+        self,
+        benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+        kl_type: str = "30M",
+        db_path: Path = DEFAULT_DB_PATH,
+    ):
+        self.benchmark_code = benchmark_code
+        self.kl_type = kl_type
+        self.db_path = Path(db_path)
+        self._mtime: Optional[float] = None
+        self._loaded: bool = False
+        self._times: List[str] = []
+        self._close_by_time: Dict[str, float] = {}
+
+    def _ensure_loaded(self) -> None:
+        if not self.db_path.exists():
+            self._loaded = True
+            return
+        try:
+            current_mtime = self.db_path.stat().st_mtime
+        except OSError:
+            return
+        if self._loaded and self._mtime == current_mtime:
+            return
+
+        close_by_time: Dict[str, float] = {}
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT date, close
+                    FROM kline_data
+                    WHERE code = ? AND kl_type = ?
+                    ORDER BY date ASC
+                    """,
+                    (self.benchmark_code, self.kl_type),
+                ).fetchall()
+            for dt_val, close_val in rows:
+                if close_val is None:
+                    continue
+                close_by_time[_norm_bar_time(dt_val)] = float(close_val)
+        except sqlite3.Error:
+            pass
+
+        self._close_by_time = close_by_time
+        self._times = sorted(close_by_time.keys())
+        self._mtime = current_mtime
+        self._loaded = True
+
+    def get_close(self, bar_time: Any) -> Optional[float]:
+        """Return exact benchmark close at `bar_time`, or latest prior bar close if slightly misaligned."""
+        self._ensure_loaded()
+        if not self._times:
+            return None
+        key = _norm_bar_time(bar_time)
+        exact = self._close_by_time.get(key)
+        if exact is not None:
+            return exact
+        idx = bisect_left(self._times, key) - 1
+        if idx >= 0:
+            return self._close_by_time[self._times[idx]]
+        return None
+
+
+_BENCHMARK_CACHE: Dict[Tuple[Path, str, str], BenchmarkBarStore] = {}
+
+
+def get_benchmark_bar_store(
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+    kl_type: str = "30M",
+    db_path: Path = DEFAULT_DB_PATH,
+) -> BenchmarkBarStore:
+    key = (Path(db_path).resolve(), str(benchmark_code), str(kl_type))
+    store = _BENCHMARK_CACHE.get(key)
+    if store is None:
+        store = BenchmarkBarStore(benchmark_code=benchmark_code, kl_type=kl_type, db_path=key[0])
+        _BENCHMARK_CACHE[key] = store
+    return store

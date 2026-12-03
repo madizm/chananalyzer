@@ -56,6 +56,7 @@ class StabilityModelDescriptor:
     quality_status: str
     brier_score: float | None = None
     ece: float | None = None
+    daily_cs_auc: float | None = None
     model_type: str | None = None
     calibration: str | None = None
 
@@ -69,6 +70,7 @@ class StabilityModelDescriptor:
             "codeCount": self.code_count,
             "dataEnd": self.data_end,
             "testAuc": self.test_auc,
+            "dailyCsAuc": self.daily_cs_auc,
             "averagePrecision": self.average_precision,
             "positiveRate": self.positive_rate,
             "qualityStatus": self.quality_status,
@@ -263,6 +265,7 @@ class StabilityModelRegistry:
                 quality_status=self._quality_status(test_auc),
                 brier_score=self._optional_float(metrics.get("test_brier_score")),
                 ece=self._optional_float(metrics.get("test_ece")),
+                daily_cs_auc=self._optional_float(metrics.get("test_daily_cs_auc")),
                 model_type=str(metrics.get("model_type") or (run_config.get("model") or {}).get("model_type") or "") or None,
                 calibration=str(metrics.get("calibration") or (run_config.get("model") or {}).get("calibration") or "") or None,
             )
@@ -389,6 +392,7 @@ class StabilityModelRegistry:
             quality_status=self._quality_status(test_auc),
             brier_score=self._optional_float(metrics.get("test_brier_score")),
             ece=self._optional_float(metrics.get("test_ece")),
+            daily_cs_auc=self._optional_float(metrics.get("test_daily_cs_auc")),
             model_type=str(metrics.get("model_type") or model_cfg.get("model_type") or model_cfg.get("type") or "") or None,
             calibration=str(metrics.get("calibration") or model_cfg.get("calibration") or "") or None,
         )

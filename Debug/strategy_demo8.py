@@ -74,6 +74,8 @@ from Debug.bsp_point_in_time_label import (
     collect_point_in_time_samples_for_code,
 )
 from Debug.bsp_market_context import (
+    DEFAULT_BENCHMARK_CODE,
+    extract_atr_normalized_features,
     extract_normalized_chan_features,
     extract_zs_context_features,
     get_market_context_store,
@@ -81,6 +83,7 @@ from Debug.bsp_market_context import (
 from Debug.bsp_model_core import (
     build_bsp_estimator,
     build_clean_feature_meta,
+    compute_daily_cs_auc,
     compute_feature_baseline,
     compute_feature_importance,
     expected_calibration_error,
@@ -271,6 +274,7 @@ def confirmed_bi_feature(
     if child_level_chan is not None:
         feature.update(child_level_feature(klu, klu.klc, child_level_chan))
     feature.update(extract_normalized_chan_features(bi, klu, previous_bsp))
+    feature.update(extract_atr_normalized_features(klus, pos, bi))
     if level_chan is not None:
         feature.update(extract_zs_context_features(level_chan, bi, klu))
     if include_market_context and code:
@@ -332,6 +336,10 @@ def collect_confirmed_bi_samples_for_code(
     quality_horizon_bars: int = 24,
     take_profit: float = 0.05,
     stop_loss: float = 0.03,
+    quality_mode: str = "fixed",
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+    tp_atr_mult: float = 3.5,
+    sl_atr_mult: float = 2.1,
 ) -> Tuple[str, List[SignalSample]]:
     def _builder(*args, **kwargs):
         kwargs["include_market_context"] = include_market_context
@@ -352,6 +360,10 @@ def collect_confirmed_bi_samples_for_code(
             horizon_bars=quality_horizon_bars,
             take_profit=take_profit,
             stop_loss=stop_loss,
+            quality_mode=quality_mode,
+            benchmark_code=benchmark_code,
+            tp_atr_mult=tp_atr_mult,
+            sl_atr_mult=sl_atr_mult,
         )
     if label_task == "stability":
         if label_mode != "point_in_time":
@@ -486,6 +498,10 @@ def collect_confirmed_bi_samples(
     quality_horizon_bars: int = 24,
     take_profit: float = 0.05,
     stop_loss: float = 0.03,
+    quality_mode: str = "fixed",
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+    tp_atr_mult: float = 3.5,
+    sl_atr_mult: float = 2.1,
 ) -> List[SignalSample]:
     worker_count = resolve_signal_workers(signal_workers, len(codes))
     samples_by_code: Dict[str, List[SignalSample]] = {}
@@ -510,6 +526,10 @@ def collect_confirmed_bi_samples(
                     quality_horizon_bars,
                     take_profit,
                     stop_loss,
+                    quality_mode,
+                    benchmark_code,
+                    tp_atr_mult,
+                    sl_atr_mult,
                 )
                 samples_by_code[code] = code_samples
                 print(f"{code}: 确认{bi_name}样本 {len(code_samples)}")
@@ -536,6 +556,10 @@ def collect_confirmed_bi_samples(
                     quality_horizon_bars,
                     take_profit,
                     stop_loss,
+                    quality_mode,
+                    benchmark_code,
+                    tp_atr_mult,
+                    sl_atr_mult,
                 ): code
                 for code in codes
             }
@@ -616,6 +640,12 @@ def summarize_scored_correctness(scores: List[float], samples: List[SignalSample
     max_dds = [float(s.max_drawdown) for s in samples if s.max_drawdown is not None]
     if max_dds:
         summary["avg_max_drawdown"] = sum(max_dds) / len(max_dds)
+    excess_vals = [float(getattr(s, "excess_return")) for s in samples if getattr(s, "excess_return", None) is not None]
+    if excess_vals:
+        summary["avg_excess_return"] = sum(excess_vals) / len(excess_vals)
+    r_vals = [float(getattr(s, "r_multiple")) for s in samples if getattr(s, "r_multiple", None) is not None]
+    if r_vals:
+        summary["avg_r_multiple"] = sum(r_vals) / len(r_vals)
     return summary
 
 
@@ -718,6 +748,7 @@ def train_correctness_model(
         "train_positive_rate": sum(y_train) / len(y_train),
         "test_positive_rate": sum(y_test) / len(y_test),
         "test_auc": metric_or_none(roc_auc_score, y_test, test_prob),
+        "test_daily_cs_auc": compute_daily_cs_auc(test_samples, test_prob),
         "test_average_precision": metric_or_none(average_precision_score, y_test, test_prob),
         "test_brier_score": safe_brier_score(y_test, test_prob),
         "test_ece": expected_calibration_error(y_test, test_prob),
@@ -972,6 +1003,10 @@ def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict
         "stability_days": args.stability_days,
         "stability_window_mode": args.stability_window_mode,
         "quality_horizon_bars": getattr(args, "quality_horizon_bars", 24),
+        "quality_mode": getattr(args, "quality_mode", "fixed"),
+        "benchmark_code": getattr(args, "benchmark_code", DEFAULT_BENCHMARK_CODE),
+        "tp_atr_mult": getattr(args, "tp_atr_mult", 3.5),
+        "sl_atr_mult": getattr(args, "sl_atr_mult", 2.1),
         "take_profit": getattr(args, "take_profit", 0.05),
         "stop_loss": getattr(args, "stop_loss", 0.03),
         "with_market_context": include_market_context,
@@ -1029,6 +1064,10 @@ def parse_args():
     parser.add_argument("--stability-days", type=int, default=0, help="stability 任务中，观察后续 N 个自然日后贴稳定性标签。")
     parser.add_argument("--stability-window-mode", choices=["any", "all"], default="any", help="多个稳定性窗口同时配置时，any 表示任一满足即关闭，all 表示全部满足才关闭。")
     parser.add_argument("--quality-horizon-bars", type=int, default=24, help="quality 任务中，观察后续 N 根30M K线（默认24≈3交易日）。")
+    parser.add_argument("--quality-mode", choices=["fixed", "atr", "excess_atr"], default="fixed", help="quality 屏障模式：fixed=固定止盈止损(默认) / atr=波动率自适应 / excess_atr=ATR自适应+相对基准超额收益。")
+    parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE, help="excess_atr 模式的基准指数代码，默认 000300.SH。")
+    parser.add_argument("--tp-atr-mult", type=float, default=3.5, help="atr/excess_atr 止盈 ATR 倍数，默认 3.5。")
+    parser.add_argument("--sl-atr-mult", type=float, default=2.1, help="atr/excess_atr 止损 ATR 倍数，默认 2.1。")
     parser.add_argument("--take-profit", type=float, default=0.05, help="quality 任务止盈比例，默认 0.05 (+5%%)。")
     parser.add_argument("--stop-loss", type=float, default=0.03, help="quality 任务止损比例，默认 0.03 (-3%%)。")
     parser.add_argument("--model-type", choices=["hgb", "rf", "lgbm"], default="hgb", help="分类器类型：hgb (HistGradientBoosting 默认), rf (旧版随机森林), lgbm。")
@@ -1082,6 +1121,10 @@ if __name__ == "__main__":
         args.quality_horizon_bars,
         args.take_profit,
         args.stop_loss,
+        args.quality_mode,
+        args.benchmark_code,
+        args.tp_atr_mult,
+        args.sl_atr_mult,
     )
     if not samples:
         raise ValueError(f"没有生成任何确认{bi_name}样本，请检查数据源连接、股票代码、时间范围或稳定性观察窗口。")

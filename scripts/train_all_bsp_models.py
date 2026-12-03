@@ -25,6 +25,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from Debug.bsp_market_context import DEFAULT_BENCHMARK_CODE, get_benchmark_bar_store
 from Debug.bsp_model_core import (
     build_clean_feature_meta,
     compute_feature_baseline,
@@ -40,8 +41,10 @@ from Debug.bsp_point_in_time_label import (
     bsp_by_key,
     bsp_by_signal_identity,
     bsp_type_set,
+    evaluate_quality_step,
     latest_confirmed_bi_idx,
     match_pending_bsp,
+    resolve_quality_barriers,
     sample_key,
     signal_identity,
     target_bsp_by_key,
@@ -103,6 +106,10 @@ def _collect_four_tasks_for_code(
     take_profit: float,
     stop_loss: float,
     include_market_context: bool,
+    quality_mode: str = "fixed",
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE,
+    tp_atr_mult: float = 3.5,
+    sl_atr_mult: float = 2.1,
 ) -> Tuple[str, Dict[Tuple[str, str], List[SignalSample]], Optional[str]]:
     """Single step_load pass collecting (task, side) samples for one stock."""
     buckets: Dict[Tuple[str, str], List[SignalSample]] = {
@@ -120,6 +127,7 @@ def _collect_four_tasks_for_code(
             kwargs["include_market_context"] = include_market_context
             return raw_builder(*args, **kwargs)
 
+        benchmark_store = get_benchmark_bar_store(benchmark_code) if benchmark_code else None
         parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
         chan = build_chan_fn(code, begin_time, end_time)
 
@@ -134,13 +142,15 @@ def _collect_four_tasks_for_code(
             final_klus = list(level_chan.klu_iter())
             if not final_klus:
                 continue
-            decision_klu = final_klus[-1]
+            decision_pos = len(final_klus) - 1
+            decision_klu = final_klus[decision_pos]
             decision_klu_idx = int(decision_klu.idx)
             decision_time = ctime_to_str(decision_klu.time)
             current_date = _date_part(decision_time)
             bar_high = float(decision_klu.high)
             bar_low = float(decision_klu.low)
             bar_close = float(decision_klu.close)
+            bench_close = benchmark_store.get_close(decision_time) if benchmark_store is not None else None
 
             pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
             sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
@@ -215,56 +225,41 @@ def _collect_four_tasks_for_code(
                 # --- B. Close pending quality Triple-Barrier windows ---
                 closed_qual = []
                 for pkey, pending in pending_qual[signal_side].items():
-                    if decision_klu_idx <= pending.decision_klu_idx:
+                    outcome = evaluate_quality_step(
+                        pending=pending,
+                        bar_high=bar_high,
+                        bar_low=bar_low,
+                        bar_close=bar_close,
+                        current_date=current_date,
+                        decision_klu_idx=decision_klu_idx,
+                        horizon_bars=quality_horizon_bars,
+                        enforce_t1=True,
+                        quality_mode=quality_mode,
+                        benchmark_close=bench_close,
+                    )
+                    if outcome is None:
                         continue
-                    pending.bars_elapsed = decision_klu_idx - pending.decision_klu_idx
-                    entry_p = pending.entry_price
-                    if entry_p <= 0:
-                        closed_qual.append(pkey)
+                    closed_qual.append(pkey)
+                    if outcome.get("drop"):
                         continue
-                    if target_is_buy:
-                        bar_gain = (bar_high - entry_p) / entry_p
-                        bar_dd = (bar_low - entry_p) / entry_p
-                        close_ret = (bar_close - entry_p) / entry_p
-                    else:
-                        bar_gain = (entry_p - bar_low) / entry_p
-                        bar_dd = (entry_p - bar_high) / entry_p
-                        close_ret = (entry_p - bar_close) / entry_p
-
-                    pending.max_gain = max(pending.max_gain, bar_gain)
-                    pending.max_drawdown = min(pending.max_drawdown, bar_dd)
-
-                    can_exit = (not target_is_buy) or (current_date > pending.decision_date)
-                    hit_tp = can_exit and bar_gain >= take_profit
-                    hit_sl = can_exit and bar_dd <= -stop_loss
-
-                    exit_reason = None
-                    label = None
-                    realized_ret = None
-                    if hit_sl and hit_tp:
-                        exit_reason, label, realized_ret = "quality_stop_loss_ambiguous", 0, -stop_loss
-                    elif hit_sl:
-                        exit_reason, label, realized_ret = "quality_stop_loss", 0, -stop_loss
-                    elif hit_tp:
-                        exit_reason, label, realized_ret = "quality_take_profit", 1, take_profit
-                    elif pending.bars_elapsed >= quality_horizon_bars and can_exit:
-                        exit_reason, label, realized_ret = "quality_horizon_timeout", 0, close_ret
-
-                    if label is not None:
-                        sample = pending.sample
-                        sample.label = label
-                        sample.realized_return = float(realized_ret)
-                        sample.forward_return = float(close_ret)
-                        sample.max_gain = float(pending.max_gain)
-                        sample.max_drawdown = float(pending.max_drawdown)
-                        sample.exit_reason = exit_reason
-                        setattr(sample, "window_close_time", decision_time)
-                        setattr(sample, "window_close_reason", exit_reason)
-                        setattr(sample, "horizon_bars", quality_horizon_bars)
-                        setattr(sample, "take_profit", take_profit)
-                        setattr(sample, "stop_loss", stop_loss)
-                        buckets[("quality", signal_side)].append(sample)
-                        closed_qual.append(pkey)
+                    sample = pending.sample
+                    sample.label = int(outcome["label"])
+                    sample.realized_return = float(outcome["realized_return"])
+                    sample.forward_return = float(outcome["forward_return"])
+                    sample.max_gain = float(outcome["max_gain"])
+                    sample.max_drawdown = float(outcome["max_drawdown"])
+                    sample.exit_reason = str(outcome["exit_reason"])
+                    setattr(sample, "quality_mode", quality_mode)
+                    setattr(sample, "excess_return", float(outcome["excess_return"]))
+                    setattr(sample, "r_multiple", float(outcome["r_multiple"]))
+                    setattr(sample, "eff_take_profit", float(outcome["eff_take_profit"]))
+                    setattr(sample, "eff_stop_loss", float(outcome["eff_stop_loss"]))
+                    setattr(sample, "window_close_time", decision_time)
+                    setattr(sample, "window_close_reason", str(outcome["exit_reason"]))
+                    setattr(sample, "horizon_bars", quality_horizon_bars)
+                    setattr(sample, "take_profit", float(outcome["eff_take_profit"]))
+                    setattr(sample, "stop_loss", float(outcome["eff_stop_loss"]))
+                    buckets[("quality", signal_side)].append(sample)
                 for pkey in closed_qual:
                     pending_qual[signal_side].pop(pkey, None)
 
@@ -278,6 +273,16 @@ def _collect_four_tasks_for_code(
                 )
                 if not cur_target:
                     continue
+
+                eff_tp, eff_sl = resolve_quality_barriers(
+                    quality_mode=quality_mode,
+                    final_klus=final_klus,
+                    decision_pos=decision_pos,
+                    take_profit=take_profit,
+                    stop_loss=stop_loss,
+                    tp_atr_mult=tp_atr_mult,
+                    sl_atr_mult=sl_atr_mult,
+                )
 
                 for bi in level_chan.bi_list:
                     if not bi.is_sure:
@@ -370,7 +375,7 @@ def _collect_four_tasks_for_code(
                             bi_end_time=bi_end_str,
                             bi_direction=bi_dir,
                             label_mode="point_in_time_quality",
-                            label_source="as_of_replay_triple_barrier",
+                            label_source=f"as_of_replay_triple_barrier_{quality_mode}",
                         )
                         setattr(q_sample, "first_seen_bsp_types", bsp_types_str)
                         setattr(q_sample, "first_seen_bsp_side", signal_side)
@@ -382,6 +387,9 @@ def _collect_four_tasks_for_code(
                             decision_date=current_date,
                             entry_price=bar_close,
                             target_is_buy=target_is_buy,
+                            eff_take_profit=eff_tp,
+                            eff_stop_loss=eff_sl,
+                            benchmark_entry_price=bench_close,
                         )
                         seen_qual[signal_side].add(key)
 
@@ -427,7 +435,11 @@ def _train_and_save(
         calibration=args.calibration,
     )
 
-    label_source = "as_of_replay_stability" if label_task == "stability" else "as_of_replay_triple_barrier"
+    label_source = (
+        "as_of_replay_stability"
+        if label_task == "stability"
+        else f"as_of_replay_triple_barrier_{args.quality_mode}"
+    )
     run_config = {
         "begin_time": args.begin_time,
         "end_time": args.end_time,
@@ -444,6 +456,10 @@ def _train_and_save(
         "stability_days": 0,
         "stability_window_mode": "any",
         "quality_horizon_bars": args.quality_horizon_bars,
+        "quality_mode": args.quality_mode,
+        "benchmark_code": args.benchmark_code,
+        "tp_atr_mult": args.tp_atr_mult,
+        "sl_atr_mult": args.sl_atr_mult,
         "take_profit": args.take_profit,
         "stop_loss": args.stop_loss,
         "with_market_context": args.with_market_context,
@@ -582,6 +598,10 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
                 args.take_profit,
                 args.stop_loss,
                 args.with_market_context,
+                args.quality_mode,
+                args.benchmark_code,
+                args.tp_atr_mult,
+                args.sl_atr_mult,
             ): code
             for code in codes
         }
@@ -638,6 +658,9 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
                     "test_samples": metrics["test_samples"],
                     "features": metrics["feature_count"],
                     "auc": round(metrics["test_auc"] or 0.0, 4),
+                    "cs_auc": round(metrics["test_daily_cs_auc"], 4)
+                    if metrics.get("test_daily_cs_auc") is not None
+                    else None,
                     "ap": round(metrics["test_average_precision"] or 0.0, 4),
                     "brier": round(metrics["test_brier_score"] or 0.0, 4),
                     "ece": round(metrics["test_ece"] or 0.0, 4),
@@ -645,6 +668,12 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
                     "top20_hit": round(top20.get("hit_rate") or 0.0, 4),
                     "top5_ret": round(top5.get("avg_realized_return"), 4)
                     if top5.get("avg_realized_return") is not None
+                    else None,
+                    "top5_excess": round(top5.get("avg_excess_return"), 4)
+                    if top5.get("avg_excess_return") is not None
+                    else None,
+                    "top5_r": round(top5.get("avg_r_multiple"), 3)
+                    if top5.get("avg_r_multiple") is not None
                     else None,
                     "train_sec": round(time.time() - t_train, 1),
                 }
@@ -670,6 +699,10 @@ def parse_args():
     parser.add_argument("--score-thresholds", default="0.55,0.60,0.65")
     parser.add_argument("--stability-bars", type=int, default=16)
     parser.add_argument("--quality-horizon-bars", type=int, default=24)
+    parser.add_argument("--quality-mode", choices=["fixed", "atr", "excess_atr"], default="fixed")
+    parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE)
+    parser.add_argument("--tp-atr-mult", type=float, default=3.5)
+    parser.add_argument("--sl-atr-mult", type=float, default=2.1)
     parser.add_argument("--take-profit", type=float, default=0.05)
     parser.add_argument("--stop-loss", type=float, default=0.03)
     parser.add_argument("--model-type", choices=["hgb", "rf", "lgbm"], default="hgb")

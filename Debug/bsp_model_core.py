@@ -22,7 +22,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss
+from sklearn.metrics import brier_score_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 
 
@@ -342,6 +342,38 @@ def safe_brier_score(y_true: Sequence[int], y_prob: Sequence[float]) -> Optional
     if len(y_true) == 0:
         return None
     return float(brier_score_loss(y_true, y_prob))
+
+
+def compute_daily_cs_auc(
+    samples: Sequence[Any],
+    probs: Sequence[float],
+    *,
+    min_daily_samples: int = 10,
+) -> Optional[float]:
+    """Compute mean cross-sectional ROC-AUC averaged across trading days.
+
+    Decouples pure stock-selection ranking power (within the same trading day)
+    from cross-day market regime shifts that affect pooled ROC-AUC.
+    """
+    if not samples or len(samples) != len(probs):
+        return None
+    by_day: Dict[str, Tuple[List[int], List[float]]] = {}
+    for sample, prob in zip(samples, probs):
+        day = str(getattr(sample, "open_time", "") or "")[:10]
+        if not day:
+            continue
+        ys, ps = by_day.setdefault(day, ([], []))
+        ys.append(int(sample.label))
+        ps.append(float(prob))
+
+    daily_aucs: List[float] = []
+    for ys, ps in by_day.values():
+        if len(ys) < min_daily_samples or len(set(ys)) < 2:
+            continue
+        daily_aucs.append(float(roc_auc_score(ys, ps)))
+    if not daily_aucs:
+        return None
+    return float(sum(daily_aucs) / len(daily_aucs))
 
 
 def compute_feature_importance(
