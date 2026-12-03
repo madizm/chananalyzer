@@ -1,7 +1,10 @@
 const messageElement = document.getElementById('message');
 const filtersElement = document.getElementById('filters');
 const summaryElement = document.getElementById('summary');
+const distributionTitleElement = document.getElementById('distribution-title');
 const distributionElement = document.getElementById('distribution');
+const presetSecondBuyButton = document.getElementById('preset-second-buy');
+const presetFirstQualityButton = document.getElementById('preset-first-quality');
 const sideStatsTitleElement = document.getElementById('side-stats-title');
 const sideStatsElement = document.getElementById('side-stats');
 const industryStatsTitleElement = document.getElementById('industry-stats-title');
@@ -28,6 +31,58 @@ function showMessage(text, isError = false) {
 function formatNumber(value, digits = 0) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return '-';
   return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: digits, minimumFractionDigits: digits });
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function metricLabel(metricName) {
+  if (metricName === 'quality') return '盈利质量';
+  if (metricName === 'composite') return '综合分';
+  return '稳定概率';
+}
+
+function formatDeltaPct(value) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '';
+  const pct = Number(value) * 100;
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+}
+
+function renderAttributions(signal, sortBy) {
+  const attrs = signal.attributions;
+  const fallbackText = signal.top_reasons || '';
+  if (!attrs || typeof attrs !== 'object') {
+    if (!fallbackText) return '-';
+    return `<span title="${escapeHtml(fallbackText)}">${escapeHtml(fallbackText)}</span>`;
+  }
+  const preferQuality = sortBy === 'quality' || (signal.target_group === 'first' && (attrs.quality_positive || attrs.quality_negative));
+  const posList = (preferQuality && attrs.quality_positive && attrs.quality_positive.length)
+    ? attrs.quality_positive
+    : (attrs.positive || []);
+  const negList = (preferQuality && attrs.quality_negative && attrs.quality_negative.length)
+    ? attrs.quality_negative
+    : (attrs.negative || []);
+  const prefix = preferQuality && ((attrs.quality_positive && attrs.quality_positive.length) || (attrs.quality_negative && attrs.quality_negative.length)) ? '质' : '稳';
+
+  const tags = [];
+  for (const item of posList.slice(0, 2)) {
+    const tip = `${prefix}加分 | ${item.feature}: 当前=${item.value ?? '-'} / 基准=${item.baseline ?? '-'} (${formatDeltaPct(item.deltaProb)})`;
+    tags.push(`<span class="attr-tag pos" title="${escapeHtml(tip)}">${escapeHtml(item.feature)} ${formatDeltaPct(item.deltaProb)}</span>`);
+  }
+  for (const item of negList.slice(0, 2)) {
+    const tip = `${prefix}扣分 | ${item.feature}: 当前=${item.value ?? '-'} / 基准=${item.baseline ?? '-'} (${formatDeltaPct(item.deltaProb)})`;
+    tags.push(`<span class="attr-tag neg" title="${escapeHtml(tip)}">${escapeHtml(item.feature)} ${formatDeltaPct(item.deltaProb)}</span>`);
+  }
+  if (!tags.length) {
+    return fallbackText ? `<span title="${escapeHtml(fallbackText)}">${escapeHtml(fallbackText)}</span>` : '-';
+  }
+  return `<div class="attr-tags" title="${escapeHtml(fallbackText)}">${tags.join('')}</div>`;
 }
 
 function formatPct(value) {
@@ -124,8 +179,10 @@ function renderSummary(data) {
     metric('候选总数', formatNumber(summary.candidate_count ?? run.candidate_count)),
     metric('过滤后', formatNumber(summary.filtered_count ?? run.filtered_count)),
     metric('买 / 卖候选', `${formatNumber(summary.buy_candidate_count ?? run.buy_candidate_count)} / ${formatNumber(summary.sell_candidate_count ?? run.sell_candidate_count)}`),
+    metric('均盈利质量', formatPct(summary.avg_quality)),
+    metric('均综合分', formatPct(summary.avg_composite)),
     metric('目标', targetTypesLabel(summary.target_bsp_types ?? run.target_bsp_types)),
-    metric('最小概率', formatPct(data.filters ? data.filters.min_prob : summary.min_prob)),
+    metric('最小稳定 / 质量', `${formatPct(data.filters ? data.filters.min_prob : summary.min_prob)} / ${formatPct(data.filters ? data.filters.min_quality : 0)}`),
     metric('分数区间', scoreRangeLabel(data.filters || {})),
     metric('运行ID', `#${run.id || '-'}`),
   ].join('');
@@ -186,6 +243,9 @@ function renderConceptStats(items, title) {
 function renderStats(data) {
   const stats = data.stats || {};
   const distribution = stats.probability_distribution || [];
+  if (distributionTitleElement) {
+    distributionTitleElement.textContent = `分数分布（${metricLabel(data.score_metric || 'probability')}）`;
+  }
   renderDistribution(distribution);
   if (selectedBucketIndex !== null && distribution[selectedBucketIndex]) {
     const bucket = distribution[selectedBucketIndex];
@@ -200,6 +260,7 @@ function renderStats(data) {
 }
 
 function renderSignals(signals) {
+  const sortBy = (dashboardData && dashboardData.filters && dashboardData.filters.sort_by) || 'probability';
   signalCountElement.textContent = `${signals.length} 条`;
   signalsBodyElement.innerHTML = signals.map(signal => {
     const sideClass = signal.signal_side === 'buy' ? 'buy' : 'sell';
@@ -207,12 +268,15 @@ function renderSignals(signals) {
     const modelText = `${targetGroupLabel(signal.target_group)} ${signal.target_bsp_types || ''}`.trim();
     const signalTime = signal.signal_time || signal.open_time || '-';
     return `<tr>
-      <td><a class="chart-link stock-name" href="${signal.chart_url}" target="_blank" rel="noopener"><span>${signal.name || signal.code}</span><span class="stock-code">${signal.code}</span></a></td>
-      <td>${signal.industry || '-'}</td>
+      <td><a class="chart-link stock-name" href="${signal.chart_url}" target="_blank" rel="noopener"><span>${escapeHtml(signal.name || signal.code)}</span><span class="stock-code">${escapeHtml(signal.code)}</span></a></td>
+      <td>${escapeHtml(signal.industry || '-')}</td>
       <td><span class="side ${sideClass}">${sideText}</span></td>
-      <td><span class="model-tag" title="${signal.model_name || ''}">${modelText || '-'}</span></td>
-      <td title="signal: ${signalTime}">${signalTime}</td>
+      <td><span class="model-tag" title="${escapeHtml(signal.model_name || '')}">${escapeHtml(modelText || '-')}</span></td>
+      <td title="signal: ${escapeHtml(signalTime)}">${escapeHtml(signalTime)}</td>
       <td class="prob">${formatPct(signal.probability)}</td>
+      <td class="quality-prob">${formatPct(signal.quality_probability)}</td>
+      <td class="composite-score">${formatPct(signal.composite_score)}</td>
+      <td class="attr-cell">${renderAttributions(signal, sortBy)}</td>
       <td>${formatNumber(signal.price, 2)}</td>
       <td>${signal.bi_idx}</td>
       <td>${formatNumber(signal.candidate_divergence_rate, 3)}</td>
@@ -239,7 +303,9 @@ function paramsFromForm() {
   params.set('concept', filtersElement.concept.value || 'all');
   if (filtersElement.start_date.value) params.set('start_date', filtersElement.start_date.value);
   if (filtersElement.end_date.value) params.set('end_date', filtersElement.end_date.value);
-  params.set('min_prob', filtersElement.min_prob.value || '0.6');
+  params.set('min_prob', filtersElement.min_prob.value !== '' ? filtersElement.min_prob.value : '0.6');
+  params.set('min_quality', filtersElement.min_quality.value !== '' ? filtersElement.min_quality.value : '0');
+  params.set('sort_by', filtersElement.sort_by.value || 'probability');
   if (filtersElement.score_min.value) params.set('score_min', filtersElement.score_min.value);
   if (filtersElement.score_max.value) params.set('score_max', filtersElement.score_max.value);
   params.set('limit', filtersElement.limit.value || '200');
@@ -343,6 +409,50 @@ filtersElement.concept.addEventListener('change', () => {
 filtersElement.side.addEventListener('change', () => {
   void applyFiltersAndReload();
 });
+
+filtersElement.sort_by.addEventListener('change', () => {
+  filtersElement.score_min.value = '';
+  filtersElement.score_max.value = '';
+  selectedBucketIndex = null;
+  void applyFiltersAndReload();
+});
+
+filtersElement.run_id.addEventListener('change', () => {
+  filtersElement.score_min.value = '';
+  filtersElement.score_max.value = '';
+  selectedBucketIndex = null;
+  void applyFiltersAndReload();
+});
+
+if (presetSecondBuyButton) {
+  presetSecondBuyButton.addEventListener('click', () => {
+    const secondRun = runs.find(r => r.target_group === 'second');
+    if (secondRun) filtersElement.run_id.value = String(secondRun.id);
+    filtersElement.side.value = 'buy';
+    filtersElement.min_prob.value = '0.70';
+    filtersElement.min_quality.value = '0.30';
+    filtersElement.sort_by.value = 'composite';
+    filtersElement.score_min.value = '';
+    filtersElement.score_max.value = '';
+    selectedBucketIndex = null;
+    void applyFiltersAndReload();
+  });
+}
+
+if (presetFirstQualityButton) {
+  presetFirstQualityButton.addEventListener('click', () => {
+    const firstRun = runs.find(r => r.target_group === 'first');
+    if (firstRun) filtersElement.run_id.value = String(firstRun.id);
+    filtersElement.side.value = 'buy';
+    filtersElement.min_prob.value = '0.00';
+    filtersElement.min_quality.value = '0.45';
+    filtersElement.sort_by.value = 'quality';
+    filtersElement.score_min.value = '';
+    filtersElement.score_max.value = '';
+    selectedBucketIndex = null;
+    void applyFiltersAndReload();
+  });
+}
 
 async function init() {
   const runData = await fetchJson('/api/signals/runs?limit=20');

@@ -21,9 +21,11 @@ if str(ROOT_DIR) not in sys.path:
 
 from Common.ModelUniverse import (
     EQUITY_UNIVERSE,
+    QUALITY_MODEL_DIRECTORIES,
     TRACKED_INDEX_INDUSTRY,
     TRACKED_INDEX_UNIVERSE,
 )
+from Debug.bsp_model_core import explain_single_prediction
 from Debug.strategy_demo7 import (
     CHILD_DB_KL_TYPE,
     CHILD_LV_IDX,
@@ -67,7 +69,47 @@ class BspProbabilityScanConfig:
     base_model_name: Optional[str] = None
 
 
+_MODEL_BUNDLE_CACHE: Dict[Path, Tuple[object, Dict[str, int]]] = {}
+_MODEL_EXTRAS_CACHE: Dict[Path, Tuple[Optional[Dict[str, float]], Tuple[str, ...]]] = {}
+_OPTIONAL_QUALITY_CACHE: Dict[Path, Optional[Tuple[object, Dict[str, int], str]]] = {}
+
+
+def _load_model_extras(model_dir: Path, feature_meta: Dict[str, int]) -> Tuple[Optional[Dict[str, float]], Tuple[str, ...]]:
+    resolved = model_dir.resolve()
+    cached = _MODEL_EXTRAS_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    baseline: Optional[Dict[str, float]] = None
+    baseline_path = model_dir / "feature_baseline.json"
+    if baseline_path.exists():
+        try:
+            raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+            baseline = {str(k): float(v) for k, v in raw.items()}
+        except Exception:
+            baseline = None
+    top_features: Tuple[str, ...] = ()
+    imp_path = model_dir / "feature_importance.json"
+    if imp_path.exists():
+        try:
+            rows = json.loads(imp_path.read_text(encoding="utf-8"))
+            picked = [
+                str(r["feature"])
+                for r in rows
+                if isinstance(r, dict) and str(r.get("feature", "")) in feature_meta
+            ]
+            top_features = tuple(picked[:25])
+        except Exception:
+            top_features = ()
+    result = (baseline, top_features)
+    _MODEL_EXTRAS_CACHE[resolved] = result
+    return result
+
+
 def load_model_bundle(model_dir: Path):
+    resolved = model_dir.resolve()
+    cached = _MODEL_BUNDLE_CACHE.get(resolved)
+    if cached is not None:
+        return cached
     model_path = model_dir / "model.pkl"
     feature_meta_path = model_dir / "feature.meta.json"
     if not model_path.exists() or not feature_meta_path.exists():
@@ -82,7 +124,71 @@ def load_model_bundle(model_dir: Path):
             f"模型仍包含已废弃的 stability_* 特征，请重新训练后再使用：{model_dir}; "
             f"示例字段：{', '.join(deprecated_features[:3])}"
         )
-    return model, feature_meta
+    bundle = (model, feature_meta)
+    _MODEL_BUNDLE_CACHE[resolved] = bundle
+    _load_model_extras(model_dir, feature_meta)
+    return bundle
+
+
+def load_optional_quality_bundles(
+    *,
+    target_group: str,
+    signal_sides: List[str],
+    universe: str = EQUITY_UNIVERSE,
+    quality_buy_model_dir: Optional[str] = None,
+    quality_sell_model_dir: Optional[str] = None,
+) -> Dict[str, Tuple[object, Dict[str, int], str]]:
+    """Load optional Triple-Barrier quality models when present on disk."""
+    bundles: Dict[str, Tuple[object, Dict[str, int], str]] = {}
+    dir_map = QUALITY_MODEL_DIRECTORIES.get(universe, {})
+    explicit = {"buy": quality_buy_model_dir, "sell": quality_sell_model_dir}
+    for side in signal_sides:
+        raw_dir = explicit.get(side)
+        if raw_dir:
+            model_dir = Path(raw_dir)
+        else:
+            dir_name = dir_map.get((target_group, side))
+            if not dir_name:
+                continue
+            model_dir = ROOT_DIR / "Debug" / "model_output" / dir_name
+        resolved = model_dir.resolve()
+        if resolved in _OPTIONAL_QUALITY_CACHE:
+            cached = _OPTIONAL_QUALITY_CACHE[resolved]
+            if cached is not None:
+                bundles[side] = cached
+            continue
+        if not (model_dir / "model.pkl").exists() or not (model_dir / "feature.meta.json").exists():
+            _OPTIONAL_QUALITY_CACHE[resolved] = None
+            continue
+        try:
+            model, feature_meta = load_model_bundle(model_dir)
+            entry = (model, feature_meta, str(model_dir))
+            _OPTIONAL_QUALITY_CACHE[resolved] = entry
+            bundles[side] = entry
+        except Exception:
+            _OPTIONAL_QUALITY_CACHE[resolved] = None
+    return bundles
+
+
+def format_top_reasons(attributions: Optional[Dict[str, List[Dict]]]) -> str:
+    if not attributions:
+        return ""
+    segments: List[str] = []
+
+    def _fmt_side(prefix: str, pos_key: str, neg_key: str) -> None:
+        pos = attributions.get(pos_key) or []
+        neg = attributions.get(neg_key) or []
+        parts: List[str] = []
+        if pos:
+            parts.append("+" + ", ".join(f"{x['feature']}({x['deltaProb']:+.1%})" for x in pos[:2]))
+        if neg:
+            parts.append(", ".join(f"{x['feature']}({x['deltaProb']:+.1%})" for x in neg[:2]))
+        if parts:
+            segments.append(f"{prefix}: {' / '.join(parts)}")
+
+    _fmt_side("稳", "positive", "negative")
+    _fmt_side("质", "quality_positive", "quality_negative")
+    return " | ".join(segments)
 
 
 def feature_row(feature: Dict[str, float], feature_meta: Dict[str, int]) -> List[float]:
@@ -99,7 +205,36 @@ def feature_row(feature: Dict[str, float], feature_meta: Dict[str, int]) -> List
 
 
 def predict_probability(model, feature_meta: Dict[str, int], feature: Dict[str, float]) -> float:
-    return float(model.predict_proba([feature_row(feature, feature_meta)])[0][1])
+    probs = model.predict_proba([feature_row(feature, feature_meta)])[0]
+    classes = list(getattr(model, "classes_", [0, 1]))
+    pos_idx = classes.index(1) if 1 in classes else 1
+    return float(probs[pos_idx])
+
+
+def _explain_with_model(
+    model,
+    feature_meta: Dict[str, int],
+    model_dir: str,
+    feature: Dict[str, float],
+    top_k: int = 3,
+) -> Optional[Dict[str, List[Dict]]]:
+    if not model_dir:
+        return None
+    baseline, top_features = _load_model_extras(Path(model_dir), feature_meta)
+    if not baseline:
+        return None
+    candidates = top_features or tuple(sorted(feature_meta)[:25])
+    try:
+        return explain_single_prediction(
+            model,
+            feature_meta,
+            feature,
+            baseline,
+            candidate_features=candidates,
+            top_k=top_k,
+        )
+    except Exception:
+        return None
 
 
 def parse_thresholds(value: str) -> List[float]:
@@ -230,6 +365,7 @@ def score_candidate_row(
     feature_meta: Dict[str, int],
     model_dir: str,
     level_chan=None,
+    quality_bundle: Optional[Tuple[object, Dict[str, int], str]] = None,
 ) -> Optional[Dict]:
     target_is_buy = signal_side == "buy"
     entry_klu = bi.get_end_klu()
@@ -254,6 +390,26 @@ def score_candidate_row(
         decision_time=decision_time or ctime_to_str(entry_klu.time),
     )
     probability = predict_probability(model, feature_meta, feature)
+    quality_probability: Optional[float] = None
+    composite_score: Optional[float] = None
+    attributions: Dict[str, List[Dict]] = {}
+
+    stab_attr = _explain_with_model(model, feature_meta, model_dir, feature, top_k=3)
+    if stab_attr:
+        attributions["positive"] = stab_attr.get("positive", [])
+        attributions["negative"] = stab_attr.get("negative", [])
+
+    if quality_bundle is not None:
+        q_model, q_meta, q_dir = quality_bundle
+        quality_probability = predict_probability(q_model, q_meta, feature)
+        composite_score = float(probability) * float(quality_probability)
+        qual_attr = _explain_with_model(q_model, q_meta, q_dir, feature, top_k=3)
+        if qual_attr:
+            attributions["quality_positive"] = qual_attr.get("positive", [])
+            attributions["quality_negative"] = qual_attr.get("negative", [])
+
+    attributions_or_none = attributions if attributions else None
+    top_reasons = format_top_reasons(attributions_or_none)
     feature_snapshot = {
         feature_name: feature.get(feature_name)
         for feature_name in config.feature_names
@@ -271,6 +427,10 @@ def score_candidate_row(
         "klu_idx": int(entry_klu.idx),
         "price": float(entry_klu.close),
         "probability": probability,
+        "quality_probability": quality_probability,
+        "composite_score": composite_score,
+        "attributions": attributions_or_none,
+        "top_reasons": top_reasons,
         "hit_min_prob": probability >= min_prob,
         "feature_snapshot": feature_snapshot,
         "model_dir": model_dir,
@@ -292,6 +452,7 @@ def score_chan_candidates(
     recent_bars: int,
     thresholds: List[float],
     model_bundles: Dict[str, Tuple[object, Dict[str, int], str]],
+    quality_bundles: Optional[Dict[str, Tuple[object, Dict[str, int], str]]] = None,
 ) -> List[Dict]:
     level_chan = chan[MODEL_LV_IDX]
     child_level_chan = chan[CHILD_LV_IDX]
@@ -303,10 +464,12 @@ def score_chan_candidates(
     if recent_bars > 0 and final_klus:
         recent_min_klu_idx = int(final_klus[max(0, len(final_klus) - recent_bars)].idx)
 
+    quality_bundles = quality_bundles or {}
     rows: List[Dict] = []
     for signal_side in signal_sides:
         target_is_buy = signal_side == "buy"
         model, feature_meta, model_dir = model_bundles[signal_side]
+        quality_bundle = quality_bundles.get(signal_side)
         if config.label_task == "stability":
             bsps = target_bsp_by_key(
                 code=code,
@@ -352,6 +515,7 @@ def score_chan_candidates(
                 feature_meta=feature_meta,
                 model_dir=model_dir,
                 level_chan=level_chan,
+                quality_bundle=quality_bundle,
             )
             if row is not None:
                 rows.append(row)
@@ -371,9 +535,19 @@ def scan_code(
     thresholds: List[float],
     buy_model_dir: str,
     sell_model_dir: str,
+    universe: str = EQUITY_UNIVERSE,
+    quality_buy_model_dir: Optional[str] = None,
+    quality_sell_model_dir: Optional[str] = None,
 ) -> Tuple[str, List[Dict], Optional[str]]:
     try:
         model_bundles = load_model_bundles(signal_sides, buy_model_dir, sell_model_dir)
+        quality_bundles = load_optional_quality_bundles(
+            target_group=config.target_group,
+            signal_sides=signal_sides,
+            universe=universe,
+            quality_buy_model_dir=quality_buy_model_dir,
+            quality_sell_model_dir=quality_sell_model_dir,
+        )
         parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
         chan = build_scan_chan(config, code, begin_time, end_time)
         for _ in chan.step_load():
@@ -389,6 +563,7 @@ def scan_code(
             recent_bars=recent_bars,
             thresholds=thresholds,
             model_bundles=model_bundles,
+            quality_bundles=quality_bundles,
         )
         return code, rows, None
     except Exception as exc:
@@ -445,6 +620,9 @@ def write_csv(path: Path, rows: List[Dict], thresholds: List[float], feature_nam
         "klu_idx",
         "price",
         "probability",
+        "quality_probability",
+        "composite_score",
+        "top_reasons",
         "hit_min_prob",
         *threshold_fields,
         *feature_names,
@@ -510,6 +688,10 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
             klu_idx INTEGER NOT NULL,
             price REAL NOT NULL,
             probability REAL NOT NULL,
+            quality_probability REAL,
+            composite_score REAL,
+            attributions_json TEXT,
+            top_reasons TEXT,
             hit_min_prob INTEGER NOT NULL,
             threshold_hits TEXT NOT NULL,
             feature_snapshot_json TEXT NOT NULL,
@@ -542,6 +724,14 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN signal_time TEXT")
     if "decision_time" not in existing_columns:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN decision_time TEXT")
+    if "quality_probability" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN quality_probability REAL")
+    if "composite_score" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN composite_score REAL")
+    if "attributions_json" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN attributions_json TEXT")
+    if "top_reasons" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN top_reasons TEXT")
     existing_run_columns = {
         row[1]
         for row in conn.execute("PRAGMA table_info(bsp_probability_scan_runs)").fetchall()
@@ -554,6 +744,14 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_decision_time "
         "ON bsp_probability_scan_signals(decision_time)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_quality_probability "
+        "ON bsp_probability_scan_signals(quality_probability)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_composite_score "
+        "ON bsp_probability_scan_signals(composite_score)"
     )
     conn.commit()
 
@@ -652,6 +850,9 @@ def save_scan_to_db(
         signal_rows = []
         for row in rows:
             threshold_hits = {field: bool(row.get(field)) for field in threshold_fields}
+            q_prob = row.get("quality_probability")
+            c_score = row.get("composite_score")
+            attrs = row.get("attributions")
             signal_rows.append((
                 run_id,
                 row["model_name"],
@@ -666,6 +867,10 @@ def save_scan_to_db(
                 int(row["klu_idx"]),
                 float(row["price"]),
                 float(row["probability"]),
+                float(q_prob) if q_prob is not None else None,
+                float(c_score) if c_score is not None else None,
+                json.dumps(attrs, ensure_ascii=False) if attrs is not None else None,
+                row.get("top_reasons") or None,
                 int(bool(row["hit_min_prob"])),
                 json.dumps(threshold_hits, ensure_ascii=False),
                 json.dumps(json_safe_feature_snapshot(row), ensure_ascii=False),
@@ -676,9 +881,10 @@ def save_scan_to_db(
             """
             INSERT INTO bsp_probability_scan_signals (
                 run_id, model_name, target_group, target_bsp_types, code, signal_side,
-                open_time, signal_time, decision_time, bi_idx, klu_idx, price, probability, hit_min_prob,
-                threshold_hits, feature_snapshot_json, model_dir, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                open_time, signal_time, decision_time, bi_idx, klu_idx, price, probability,
+                quality_probability, composite_score, attributions_json, top_reasons,
+                hit_min_prob, threshold_hits, feature_snapshot_json, model_dir, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             signal_rows,
         )

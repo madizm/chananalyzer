@@ -15,7 +15,7 @@ if errorlevel 1 (
     exit /b %errorlevel%
 )
 
-python .\Debug\scan_bsp_probability.py --target-group second --min-prob 0.7 --all >> "%LOG_FILE%" 2>&1
+python .\Debug\scan_bsp_probability.py --target-group first,second --min-prob 0.6 --all >> "%LOG_FILE%" 2>&1
 if errorlevel 1 (
     echo [%date% %time%] scan_bsp_probability.py failed, exit code %errorlevel% >> "%LOG_FILE%"
     exit /b %errorlevel%

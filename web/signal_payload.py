@@ -55,6 +55,15 @@ def _parse_run(row: sqlite3.Row) -> Dict[str, Any]:
     return data
 
 
+def _optional_float(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_signal(row: sqlite3.Row) -> Dict[str, Any]:
     data = _row_dict(row)
     data["hit_min_prob"] = bool(data.get("hit_min_prob"))
@@ -64,6 +73,11 @@ def _parse_signal(row: sqlite3.Row) -> Dict[str, Any]:
         for key, value in data["feature_snapshot"].items():
             data.setdefault(key, value)
     data.pop("feature_snapshot_json", None)
+    data["quality_probability"] = _optional_float(data.get("quality_probability"))
+    data["composite_score"] = _optional_float(data.get("composite_score"))
+    data["attributions"] = _json_loads(data.get("attributions_json"), None)
+    data.pop("attributions_json", None)
+    data["top_reasons"] = data.get("top_reasons") or ""
     data["name"] = data.get("name") or data.get("code")
     data["chart_url"] = _chart_url(data)
     return data
@@ -205,7 +219,15 @@ def _attach_concepts(conn: sqlite3.Connection, signals: List[Dict[str, Any]]) ->
         signal["concepts"] = concept_by_code.get(str(signal.get("code") or ""), [])
 
 
-def _distribution(signals: List[Dict[str, Any]], min_prob: float) -> List[Dict[str, Any]]:
+def _metric_value(signal: Dict[str, Any], metric: str) -> Optional[float]:
+    if metric == "quality":
+        return _optional_float(signal.get("quality_probability"))
+    if metric == "composite":
+        return _optional_float(signal.get("composite_score"))
+    return _optional_float(signal.get("probability"))
+
+
+def _distribution(signals: List[Dict[str, Any]], min_prob: float, metric: str = "probability") -> List[Dict[str, Any]]:
     buckets = [
         {
             "bucket": f"{idx / 10:.1f}-{(idx + 1) / 10:.1f}",
@@ -220,8 +242,10 @@ def _distribution(signals: List[Dict[str, Any]], min_prob: float) -> List[Dict[s
         for idx in range(10)
     ]
     for signal in signals:
-        probability = float(signal.get("probability") or 0.0)
-        idx = max(0, min(9, int(probability * 10)))
+        score = _metric_value(signal, metric)
+        if score is None:
+            continue
+        idx = max(0, min(9, int(score * 10)))
         buckets[idx]["count"] += 1
         buckets[idx]["_signals"].append(signal)
     for bucket in buckets:
@@ -230,6 +254,11 @@ def _distribution(signals: List[Dict[str, Any]], min_prob: float) -> List[Dict[s
         bucket["concept_stats"] = _concept_stats(bucket["_signals"])
         bucket.pop("_signals", None)
     return buckets
+
+
+def _avg_optional(items: List[Dict[str, Any]], key: str) -> Optional[float]:
+    vals = [float(item[key]) for item in items if item.get(key) is not None]
+    return sum(vals) / len(vals) if vals else None
 
 
 def _side_stats(signals: List[Dict[str, Any]], min_prob: float) -> List[Dict[str, Any]]:
@@ -243,6 +272,8 @@ def _side_stats(signals: List[Dict[str, Any]], min_prob: float) -> List[Dict[str
             "high_score_count": len(high_items),
             "avg_probability": sum(float(item.get("probability") or 0.0) for item in items) / len(items) if items else None,
             "max_probability": max((float(item.get("probability") or 0.0) for item in items), default=None),
+            "avg_quality": _avg_optional(items, "quality_probability"),
+            "avg_composite": _avg_optional(items, "composite_score"),
             "code_count": len({item.get("code") for item in items}),
         })
     return rows
@@ -263,6 +294,8 @@ def _industry_stats(signals: List[Dict[str, Any]], limit: int = TOP_INDUSTRY_LIM
             "code_count": len({item.get("code") for item in items}),
             "avg_probability": sum(float(item.get("probability") or 0.0) for item in items) / len(items) if items else None,
             "max_probability": max((float(item.get("probability") or 0.0) for item in items), default=None),
+            "avg_quality": _avg_optional(items, "quality_probability"),
+            "avg_composite": _avg_optional(items, "composite_score"),
         })
     rows.sort(key=lambda item: (-item["candidate_count"], -(item["avg_probability"] or 0.0), item["industry"]))
     return rows[:limit]
@@ -293,6 +326,8 @@ def _concept_stats(signals: List[Dict[str, Any]], limit: int = TOP_CONCEPT_LIMIT
             "code_count": len({item.get("code") for item in items}),
             "avg_probability": sum(float(item.get("probability") or 0.0) for item in items) / len(items) if items else None,
             "max_probability": max((float(item.get("probability") or 0.0) for item in items), default=None),
+            "avg_quality": _avg_optional(items, "quality_probability"),
+            "avg_composite": _avg_optional(items, "composite_score"),
         })
     rows.sort(key=lambda item: (-item["candidate_count"], -(item["avg_probability"] or 0.0), item["concept_name"]))
     return rows[:limit]
@@ -353,6 +388,8 @@ def _filter_signals(
     *,
     side: str,
     min_prob: float,
+    min_quality: float,
+    score_metric: str,
     score_min: Optional[float],
     score_max: Optional[float],
     industry: str,
@@ -365,6 +402,7 @@ def _filter_signals(
     filtered = []
     for signal in signals:
         probability = float(signal.get("probability") or 0.0)
+        quality_probability = _optional_float(signal.get("quality_probability"))
         if side != "both" and signal.get("signal_side") != side:
             continue
         if industry and industry != "all" and (signal.get("industry") or "未分类") != industry:
@@ -374,16 +412,22 @@ def _filter_signals(
             if not any(concept in {item.get("code"), item.get("name")} for item in concepts):
                 continue
         if score_min is not None or score_max is not None:
-            if score_min is not None and probability < score_min:
+            bucket_score = _metric_value(signal, score_metric)
+            if bucket_score is None:
+                continue
+            if score_min is not None and bucket_score < score_min:
                 continue
             if score_max is not None:
                 if score_max >= 1.0:
-                    if probability > 1.0:
+                    if bucket_score > 1.0:
                         continue
-                elif probability >= score_max:
+                elif bucket_score >= score_max:
                     continue
-        elif probability < min_prob:
-            continue
+        else:
+            if probability < min_prob:
+                continue
+            if min_quality > 0.0 and (quality_probability is None or quality_probability < min_quality):
+                continue
         open_dt = _signal_time(signal)
         if start_dt is not None and (open_dt is None or open_dt < start_dt):
             continue
@@ -393,10 +437,55 @@ def _filter_signals(
     return filtered
 
 
+def _sort_signals(signals: List[Dict[str, Any]], sort_by: str) -> List[Dict[str, Any]]:
+    if sort_by == "quality":
+        return sorted(
+            signals,
+            key=lambda s: (
+                s.get("quality_probability") is not None,
+                float(s.get("quality_probability") or -1.0),
+                float(s.get("probability") or 0.0),
+                str(s.get("signal_time") or s.get("open_time") or ""),
+            ),
+            reverse=True,
+        )
+    if sort_by == "composite":
+        return sorted(
+            signals,
+            key=lambda s: (
+                s.get("composite_score") is not None,
+                float(s.get("composite_score") or -1.0),
+                float(s.get("quality_probability") or -1.0),
+                float(s.get("probability") or 0.0),
+            ),
+            reverse=True,
+        )
+    if sort_by == "time":
+        return sorted(
+            signals,
+            key=lambda s: (
+                str(s.get("signal_time") or s.get("open_time") or ""),
+                float(s.get("composite_score") if s.get("composite_score") is not None else s.get("probability") or 0.0),
+            ),
+            reverse=True,
+        )
+    return sorted(
+        signals,
+        key=lambda s: (
+            float(s.get("probability") or 0.0),
+            float(s.get("quality_probability") or -1.0),
+            str(s.get("signal_time") or s.get("open_time") or ""),
+        ),
+        reverse=True,
+    )
+
+
 def build_signal_dashboard(
     *,
     run_id: Optional[int] = None,
     min_prob: float = 0.60,
+    min_quality: float = 0.0,
+    sort_by: str = "probability",
     score_min: Optional[float] = None,
     score_max: Optional[float] = None,
     side: str = "both",
@@ -420,10 +509,15 @@ def build_signal_dashboard(
         _attach_concepts(conn, all_signals)
         runs = list_signal_runs(limit=20, db_path=db_path)["runs"]
 
+    has_quality = any(signal.get("quality_probability") is not None for signal in all_signals)
+    score_metric = sort_by if (sort_by in ("quality", "composite") and has_quality) else "probability"
+
     filtered = _filter_signals(
         all_signals,
         side=side,
         min_prob=min_prob,
+        min_quality=min_quality,
+        score_metric=score_metric,
         score_min=score_min,
         score_max=score_max,
         industry=industry,
@@ -431,16 +525,23 @@ def build_signal_dashboard(
         start_date=start_date,
         end_date=end_date,
     )
-    filtered = filtered[:max(1, min(limit, 1000))]
+    filtered = _sort_signals(filtered, sort_by)[:max(1, min(limit, 1000))]
+    summary_payload = dict(selected_run.get("summary") or selected_run)
+    summary_payload["has_quality"] = has_quality
+    summary_payload["avg_quality"] = _avg_optional(all_signals, "quality_probability")
+    summary_payload["avg_composite"] = _avg_optional(all_signals, "composite_score")
+
     return {
         "available": True,
         "message": "",
         "runs": runs,
         "selected_run": selected_run,
-        "summary": selected_run.get("summary") or selected_run,
+        "summary": summary_payload,
+        "has_quality": has_quality,
+        "score_metric": score_metric,
         "signals": filtered,
         "stats": {
-            "probability_distribution": _distribution(all_signals, min_prob),
+            "probability_distribution": _distribution(all_signals, min_prob, metric=score_metric),
             "side_stats": _side_stats(all_signals, min_prob),
             "industry_stats": _industry_stats(all_signals),
             "concept_stats": _concept_stats(all_signals),
@@ -450,6 +551,9 @@ def build_signal_dashboard(
         "filters": {
             "run_id": selected_run["id"],
             "min_prob": min_prob,
+            "min_quality": min_quality,
+            "sort_by": sort_by,
+            "score_metric": score_metric,
             "score_min": score_min,
             "score_max": score_max,
             "side": side,

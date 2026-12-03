@@ -111,6 +111,13 @@ def parse_args():
     parser.add_argument("--end-time", default=None)
     parser.add_argument("--signal-side", choices=["buy", "sell", "both"], default="both")
     parser.add_argument("--min-prob", type=float, default=0.60)
+    parser.add_argument("--min-quality", type=float, default=0.0, help="过滤盈利质量概率下限（0 表示不限制）。")
+    parser.add_argument(
+        "--sort-by",
+        choices=["probability", "quality", "composite"],
+        default="probability",
+        help="排序维度：probability=稳定概率 / quality=盈利质量 / composite=综合分(稳定×质量)。",
+    )
     parser.add_argument("--recent-bars", type=int, default=48, help="只扫描最近 N 根30M K线内出现的买卖点；0 表示全历史。")
     parser.add_argument("--thresholds", default="0.55,0.60,0.65")
     parser.add_argument("--workers", type=int, default=0)
@@ -123,6 +130,26 @@ def parse_args():
     parser.add_argument("--db-path", default=str(DEFAULT_DB_PATH), help="扫描结果写入的 SQLite 数据库路径。")
     parser.add_argument("--save-db", action=argparse.BooleanOptionalAction, default=True, help="是否保存扫描结果到数据库。")
     return parser.parse_args()
+
+
+def _row_sort_score(row: Dict, sort_by: str) -> float:
+    if sort_by == "quality":
+        val = row.get("quality_probability")
+        return float(val) if val is not None else -1.0
+    if sort_by == "composite":
+        val = row.get("composite_score")
+        return float(val) if val is not None else -1.0
+    return float(row.get("probability") or 0.0)
+
+
+def _passes_filters(row: Dict, min_prob: float, min_quality: float) -> bool:
+    if float(row.get("probability") or 0.0) < min_prob:
+        return False
+    if min_quality > 0.0:
+        q_prob = row.get("quality_probability")
+        if q_prob is None or float(q_prob) < min_quality:
+            return False
+    return True
 
 
 def make_summary_args(args, buy_model_dir: Path, sell_model_dir: Path):
@@ -165,6 +192,7 @@ def scan_config(
                 thresholds,
                 str(buy_model_dir),
                 str(sell_model_dir),
+                args.universe,
             )
             if error:
                 failures[code] = error
@@ -187,6 +215,7 @@ def scan_config(
                     thresholds,
                     str(buy_model_dir),
                     str(sell_model_dir),
+                    args.universe,
                 ): code
                 for code in codes
             }
@@ -200,11 +229,21 @@ def scan_config(
                 rows_by_code[code] = code_rows
                 print(f"{config.target_group}/{code}: 候选 {len(code_rows)}")
 
+    sort_by = getattr(args, "sort_by", "probability")
+    min_quality = float(getattr(args, "min_quality", 0.0) or 0.0)
     rows: List[Dict] = []
     for code in codes:
         rows.extend(rows_by_code.get(code, []))
-    rows.sort(key=lambda item: (-float(item["probability"]), item["open_time"], item["code"], item["signal_side"]))
-    filtered_rows = [row for row in rows if float(row["probability"]) >= args.min_prob]
+    rows.sort(
+        key=lambda item: (
+            -_row_sort_score(item, sort_by),
+            -float(item["probability"]),
+            item["open_time"],
+            item["code"],
+            item["signal_side"],
+        )
+    )
+    filtered_rows = [row for row in rows if _passes_filters(row, args.min_prob, min_quality)]
     finished_at = datetime.now().isoformat(timespec="seconds")
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -221,6 +260,11 @@ def scan_config(
         thresholds=thresholds,
         signal_sides=signal_sides,
         worker_count=worker_count,
+    )
+    summary["min_quality"] = min_quality
+    summary["sort_by"] = sort_by
+    summary["quality_scored_count"] = sum(
+        1 for row in rows if row.get("quality_probability") is not None
     )
     if args.save_db:
         db_run_id = save_scan_to_db(
@@ -279,8 +323,17 @@ def main() -> None:
         summaries.append(summary)
         all_rows.extend(rows)
 
-    all_rows.sort(key=lambda item: (-float(item["probability"]), item["target_group"], item["open_time"], item["code"], item["signal_side"]))
-    filtered_rows = [row for row in all_rows if float(row["probability"]) >= args.min_prob]
+    all_rows.sort(
+        key=lambda item: (
+            -_row_sort_score(item, args.sort_by),
+            -float(item["probability"]),
+            item["target_group"],
+            item["open_time"],
+            item["code"],
+            item["signal_side"],
+        )
+    )
+    filtered_rows = [row for row in all_rows if _passes_filters(row, args.min_prob, args.min_quality)]
     write_csv(output_dir / "signals_all.csv", all_rows, thresholds, tuple(feature_names))
     write_csv(output_dir / "signals_filtered.csv", filtered_rows, thresholds, tuple(feature_names))
 
@@ -291,10 +344,13 @@ def main() -> None:
         "end_time": args.end_time,
         "signal_sides": signal_sides,
         "min_prob": args.min_prob,
+        "min_quality": args.min_quality,
+        "sort_by": args.sort_by,
         "recent_bars": args.recent_bars,
         "thresholds": thresholds,
         "scan_code_count": len(codes),
         "candidate_count": len(all_rows),
+        "quality_scored_count": sum(1 for row in all_rows if row.get("quality_probability") is not None),
         "filtered_count": len(filtered_rows),
         "runs": summaries,
     }

@@ -153,6 +153,8 @@ def signal_runs(limit: int = Query(20, ge=1, le=100)):
 def signal_latest(
     run_id: int | None = Query(None, description="扫描运行ID；不传则取最新一次"),
     min_prob: float = Query(0.60, ge=0.0, le=1.0),
+    min_quality: float = Query(0.0, ge=0.0, le=1.0, description="最小盈利质量概率"),
+    sort_by: str = Query("probability", pattern="^(probability|quality|composite|time)$", description="排序维度"),
     score_min: float | None = Query(None, ge=0.0, le=1.0, description="概率区间下界，点击分布桶时使用"),
     score_max: float | None = Query(None, ge=0.0, le=1.0, description="概率区间上界，点击分布桶时使用"),
     side: str = Query("both", pattern="^(buy|sell|both)$"),
@@ -166,6 +168,8 @@ def signal_latest(
         return build_signal_dashboard(
             run_id=run_id,
             min_prob=min_prob,
+            min_quality=min_quality,
+            sort_by=sort_by,
             score_min=score_min,
             score_max=score_max,
             side=side,

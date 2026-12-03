@@ -18,7 +18,7 @@
     select, input, button { height: 30px; border: 1px solid #d0d7e2; border-radius: 6px; background: #fff; padding: 0 8px; font-size: 13px; }
     input[type="number"] { width: 90px; }
     button { border-color: #2563eb; background: #2563eb; color: #fff; cursor: pointer; padding: 0 12px; }
-    .summary-grid { display: grid; grid-template-columns: repeat(8, minmax(110px, 1fr)); gap: 8px; margin-bottom: 14px; }
+    .summary-grid { display: grid; grid-template-columns: repeat(6, minmax(110px, 1fr)); gap: 8px; margin-bottom: 14px; }
     .metric { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px; min-height: 66px; }
     .metric-label { color: #64748b; font-size: 12px; }
     .metric-value { margin-top: 6px; font-size: 20px; font-weight: 700; }
@@ -52,6 +52,15 @@
     .side.sell { background: #15803d; }
     .model-tag { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; padding: 3px 7px; border-radius: 999px; background: #eef2ff; color: #3730a3; font-size: 12px; font-weight: 700; }
     .prob { font-weight: 700; }
+    .quality-prob { font-weight: 700; color: #b45309; }
+    .composite-score { font-weight: 700; color: #7c3aed; }
+    .preset-btn { border-color: #cbd5e1; background: #f8fafc; color: #1e293b; font-weight: 600; }
+    .preset-btn:hover { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; }
+    .attr-cell { max-width: 320px; white-space: normal !important; }
+    .attr-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .attr-tag { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums; }
+    .attr-tag.pos { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+    .attr-tag.neg { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
     .chart-link { color: #2563eb; text-decoration: none; font-weight: 600; }
     .stock-name { display: flex; flex-direction: column; gap: 2px; line-height: 1.1; text-decoration: none; }
     .stock-code { color: #64748b; font-size: 11px; }
@@ -88,18 +97,29 @@
       <label>概念 <select name="concept"><option value="all">全部</option></select></label>
       <label>开始 <input name="start_date" type="date" /></label>
       <label>结束 <input name="end_date" type="date" /></label>
-      <label>最小概率 <input name="min_prob" type="number" min="0" max="1" step="0.01" value="0.60" /></label>
+      <label>最小稳定 <input name="min_prob" type="number" min="0" max="1" step="0.01" value="0.60" /></label>
+      <label>最小质量 <input name="min_quality" type="number" min="0" max="1" step="0.05" value="0.00" /></label>
+      <label>排序
+        <select name="sort_by">
+          <option value="probability">稳定概率</option>
+          <option value="quality">盈利质量</option>
+          <option value="composite">综合分</option>
+          <option value="time">信号时间</option>
+        </select>
+      </label>
       <input name="score_min" type="hidden" />
       <input name="score_max" type="hidden" />
       <label>数量 <input name="limit" type="number" min="1" max="1000" step="1" value="200" /></label>
       <button type="submit">刷新</button>
+      <button type="button" class="preset-btn" id="preset-second-buy" title="二买高稳定 + 质量优选，按综合分排序">二买精选</button>
+      <button type="button" class="preset-btn" id="preset-first-quality" title="一买不限稳定，按盈利质量排序">一买高赔率</button>
     </form>
     <section class="summary-grid" id="summary"></section>
     <section class="panel" id="stats-panel">
       <div class="panel-title">统计分析</div>
       <div class="stats-row">
         <div class="stats-block">
-          <strong>分数分布</strong>
+          <strong id="distribution-title">分数分布</strong>
           <div id="distribution" class="bars"></div>
         </div>
         <div class="stats-block">
@@ -130,7 +150,10 @@
               <th>方向</th>
               <th>模型</th>
               <th>时间</th>
-              <th>概率</th>
+              <th>稳定概率</th>
+              <th>盈利质量</th>
+              <th>综合分</th>
+              <th>核心归因</th>
               <th>价格</th>
               <th>笔</th>
               <th>背驰率</th>
@@ -145,6 +168,6 @@
       </div>
     </section>
   </main>
-  <script src="/static/signals.js?v=20260517-01"></script>
+  <script src="/static/signals.js?v=20261203-01"></script>
 </body>
 </html>
