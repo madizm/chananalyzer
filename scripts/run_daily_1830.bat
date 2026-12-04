@@ -15,9 +15,15 @@ if errorlevel 1 (
     exit /b %errorlevel%
 )
 
-python .\Debug\scan_bsp_probability.py --target-group first,second --min-prob 0.6 --all >> "%LOG_FILE%" 2>&1
+python .\Debug\scan_bsp_probability.py --universe equity --target-group all --min-prob 0.6 --all >> "%LOG_FILE%" 2>&1
 if errorlevel 1 (
-    echo [%date% %time%] scan_bsp_probability.py failed, exit code %errorlevel% >> "%LOG_FILE%"
+    echo [%date% %time%] equity scan_bsp_probability.py failed, exit code %errorlevel% >> "%LOG_FILE%"
+    exit /b %errorlevel%
+)
+
+python .\Debug\scan_bsp_probability.py --universe tracked_index --target-group all --min-prob 0.6 --all >> "%LOG_FILE%" 2>&1
+if errorlevel 1 (
+    echo [%date% %time%] tracked_index scan_bsp_probability.py failed, exit code %errorlevel% >> "%LOG_FILE%"
     exit /b %errorlevel%
 )
 
