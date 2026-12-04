@@ -312,6 +312,19 @@ class StabilityModelRegistry:
         except Exception:
             return ()
 
+    def has_model(
+        self,
+        code: str,
+        label_group: str,
+        signal_side: str,
+    ) -> bool:
+        profile = self.instrument_profile(code)
+        directory_name = MODEL_DIRECTORIES.get(profile.universe, {}).get((label_group, signal_side))
+        if not directory_name:
+            return False
+        model_dir = self.root_dir / "Debug" / "model_output" / directory_name
+        return (model_dir / "model.pkl").exists() and (model_dir / "feature.meta.json").exists()
+
     def describe_model(
         self,
         code: str,

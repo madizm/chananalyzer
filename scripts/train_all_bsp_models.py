@@ -25,6 +25,13 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from Common.ModelUniverse import (
+    EQUITY_UNIVERSE,
+    MODEL_DIRECTORIES,
+    QUALITY_MODEL_DIRECTORIES,
+    TRACKED_INDEX_INDUSTRY,
+    TRACKED_INDEX_UNIVERSE,
+)
 from Debug.bsp_market_context import DEFAULT_BENCHMARK_CODE, get_benchmark_bar_store
 from Debug.bsp_model_core import (
     build_clean_feature_meta,
@@ -94,6 +101,106 @@ from Debug.strategy_demo9 import (
     run_walk_forward_validation as second_walk_forward,
     train_correctness_model as second_train_model,
 )
+from Debug.strategy_demo10 import (
+    DEPENDENCY_BSP_TYPES as THIRD_DEPENDENCY_TYPES,
+    MAIN_BS_TYPE as THIRD_MAIN_BS_TYPE,
+    TARGET_BSP_TYPES as THIRD_TARGET_TYPES,
+    build_third_chan,
+    label_definition_text as third_label_definition,
+    label_target_name as third_label_target_name,
+    point_in_time_third_feature_builder,
+)
+
+
+GROUP_SPECS = {
+    "first": {
+        "target_types": FIRST_TARGET_TYPES,
+        "dependency_types": set(),
+        "main_bs_type": "1,1p",
+        "build_chan_fn": build_first_chan,
+        "feature_builder": point_in_time_feature_builder,
+        "train_fn": first_train_model,
+        "wf_fn": first_walk_forward,
+        "label_def_fn": first_label_definition,
+        "label_target_fn": first_label_target_name,
+    },
+    "second": {
+        "target_types": SECOND_TARGET_TYPES,
+        "dependency_types": set(FIRST_BSP_TYPES),
+        "main_bs_type": SECOND_MAIN_BS_TYPE,
+        "build_chan_fn": build_second_chan,
+        "feature_builder": point_in_time_second_feature_builder,
+        "train_fn": second_train_model,
+        "wf_fn": second_walk_forward,
+        "label_def_fn": second_label_definition,
+        "label_target_fn": second_label_target_name,
+    },
+    "third": {
+        "target_types": THIRD_TARGET_TYPES,
+        "dependency_types": set(THIRD_DEPENDENCY_TYPES),
+        "main_bs_type": THIRD_MAIN_BS_TYPE,
+        "build_chan_fn": build_third_chan,
+        "feature_builder": point_in_time_third_feature_builder,
+        "train_fn": first_train_model,
+        "wf_fn": first_walk_forward,
+        "label_def_fn": third_label_definition,
+        "label_target_fn": third_label_target_name,
+    },
+}
+
+
+def resolve_output_dir_name(universe: str, group: str, label_task: str, signal_side: str) -> str:
+    table = MODEL_DIRECTORIES if label_task == "stability" else QUALITY_MODEL_DIRECTORIES
+    try:
+        return table[universe][(group, signal_side)]
+    except KeyError as exc:
+        raise ValueError(f"不支持的 universe/group/task/side: {universe}/{group}/{label_task}/{signal_side}") from exc
+
+
+def resolve_groups(group_arg: str) -> List[str]:
+    norm = str(group_arg or "").strip().lower()
+    if norm == "all":
+        return ["first", "second", "third"]
+    if norm == "both":
+        return ["first", "second"]
+    parts = [p.strip() for p in norm.split(",") if p.strip()]
+    for p in parts:
+        if p not in GROUP_SPECS:
+            raise ValueError(f"不支持的 --group: {p}，可选 first, second, third, both, all")
+    if not parts:
+        raise ValueError("--group 不能为空")
+    return list(dict.fromkeys(parts))
+
+
+def resolve_effective_barriers(universe: str, take_profit: Optional[float], stop_loss: Optional[float]) -> Tuple[float, float]:
+    default_tp = 0.025 if universe == TRACKED_INDEX_UNIVERSE else 0.05
+    default_sl = 0.015 if universe == TRACKED_INDEX_UNIVERSE else 0.03
+    return (
+        float(take_profit) if take_profit is not None else default_tp,
+        float(stop_loss) if stop_loss is not None else default_sl,
+    )
+
+
+def _fast_industry_codes(kl_type: str, industry: str, db_path: Path = ROOT_DIR / "chan.db") -> List[str]:
+    import sqlite3
+
+    if not db_path.exists():
+        return []
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT s.code
+            FROM stock_info AS s
+            WHERE s.industry = ?
+              AND EXISTS (
+                  SELECT 1 FROM kline_data AS k
+                  WHERE k.code = s.code AND k.kl_type = ?
+              )
+            ORDER BY s.code
+            """,
+            (industry, kl_type),
+        ).fetchall()
+    return [str(r[0]) for r in rows]
 
 
 def _collect_four_tasks_for_code(
@@ -119,9 +226,10 @@ def _collect_four_tasks_for_code(
         ("quality", "sell"): [],
     }
     try:
-        target_bsp_types: Set[str] = set(FIRST_TARGET_TYPES if group == "first" else SECOND_TARGET_TYPES)
-        build_chan_fn = build_first_chan if group == "first" else build_second_chan
-        raw_builder = point_in_time_feature_builder if group == "first" else point_in_time_second_feature_builder
+        spec = GROUP_SPECS[group]
+        target_bsp_types: Set[str] = set(spec["target_types"])
+        build_chan_fn = spec["build_chan_fn"]
+        raw_builder = spec["feature_builder"]
 
         def _builder(*args, **kwargs):
             kwargs["include_market_context"] = include_market_context
@@ -416,11 +524,12 @@ def _train_and_save(
     feature_meta = build_clean_feature_meta(train_samples, keep_pseudo_features=False)
     score_thresholds = [float(x) for x in args.score_thresholds.split(",") if x.strip()]
 
-    train_fn = first_train_model if group == "first" else second_train_model
-    wf_fn = first_walk_forward if group == "first" else second_walk_forward
-    label_def_fn = first_label_definition if group == "first" else second_label_definition
-    label_target_fn = first_label_target_name if group == "first" else second_label_target_name
-    target_types = sorted(FIRST_TARGET_TYPES if group == "first" else SECOND_TARGET_TYPES)
+    spec = GROUP_SPECS[group]
+    train_fn = spec["train_fn"]
+    wf_fn = spec["wf_fn"]
+    label_def_fn = spec["label_def_fn"]
+    label_target_fn = spec["label_target_fn"]
+    target_types = sorted(spec["target_types"])
 
     model, metrics, test_prob = train_fn(
         train_samples,
@@ -465,7 +574,8 @@ def _train_and_save(
         "with_market_context": args.with_market_context,
         "keep_pseudo_features": False,
         "target_bsp_types": target_types,
-        "main_bs_type": "1,1p" if group == "first" else SECOND_MAIN_BS_TYPE,
+        "main_bs_type": spec["main_bs_type"],
+        "universe": args.universe,
         "data_src": "CACHE_DB",
         "model_kl_type": DB_KL_TYPE,
         "parent_kl_type": PARENT_DB_KL_TYPE,
@@ -481,8 +591,8 @@ def _train_and_save(
         "codes_sha256": codes_digest(codes),
         "model": get_model_params(args.model_type, args.calibration, args.random_state),
     }
-    if group == "second":
-        run_config["dependency_bsp_types"] = sorted(FIRST_BSP_TYPES)
+    if spec["dependency_types"]:
+        run_config["dependency_bsp_types"] = sorted(spec["dependency_types"])
 
     metrics.update(
         {
@@ -568,7 +678,6 @@ def _train_and_save(
 
 
 def run_group(group: str, codes: List[str], args) -> List[Dict]:
-    demo_prefix = "strategy_demo8" if group == "first" else "strategy_demo9"
     base_out = Path(args.output_root)
     workers = args.workers if args.workers > 0 else max(1, min((os.cpu_count() or 4) - 2, 10))
     total = len(codes)
@@ -633,9 +742,10 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
     for label_task in ("stability", "quality"):
         for signal_side in ("buy", "sell"):
             samples = all_buckets[(label_task, signal_side)]
-            out_dir = base_out / f"{demo_prefix}_{label_task}_{signal_side}"
+            model_dir_name = resolve_output_dir_name(args.universe, group, label_task, signal_side)
+            out_dir = base_out / model_dir_name
             print(
-                f"[{group.upper()}] 训练 {demo_prefix}_{label_task}_{signal_side} (样本={len(samples)})...",
+                f"[{group.upper()}] 训练 {model_dir_name} (样本={len(samples)})...",
                 flush=True,
             )
             t_train = time.time()
@@ -652,7 +762,7 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
                 top5 = next((b for b in metrics["score_buckets"] if b["top_pct"] == 0.05), {})
                 top20 = next((b for b in metrics["score_buckets"] if b["top_pct"] == 0.20), {})
                 summary = {
-                    "model": f"{demo_prefix}_{label_task}_{signal_side}",
+                    "model": model_dir_name,
                     "train_samples": metrics["train_samples"],
                     "purged": metrics.get("purged_train_samples", 0),
                     "test_samples": metrics["test_samples"],
@@ -680,16 +790,17 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
                 print(f"  -> DONE: {json.dumps(summary, ensure_ascii=False)}", flush=True)
                 summaries.append(summary)
             except Exception as exc:
-                print(f"  -> FAILED {demo_prefix}_{label_task}_{signal_side}: {exc}", flush=True)
-                summaries.append({"model": f"{demo_prefix}_{label_task}_{signal_side}", "error": str(exc)})
+                print(f"  -> FAILED {model_dir_name}: {exc}", flush=True)
+                summaries.append({"model": model_dir_name, "error": str(exc)})
     return summaries
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="批量高速重训全部 30M 缠论稳定性 + 盈利质量模型。")
-    parser.add_argument("--group", choices=["first", "second", "both"], default="both")
-    parser.add_argument("--all", action="store_true", help="使用 chan.db 中全部 30M 股票。")
-    parser.add_argument("--codes", default=None, help="逗号分隔测试股票列表。")
+    parser = argparse.ArgumentParser(description="批量高速重训全部 30M 缠论稳定性 + 盈利质量模型（支持一/二/三类与个股/指数）。")
+    parser.add_argument("--group", default="both", help="训练组：first、second、third、both(一+二类)、all(一+二+三类) 或逗号分隔。")
+    parser.add_argument("--universe", choices=[EQUITY_UNIVERSE, TRACKED_INDEX_UNIVERSE], default=EQUITY_UNIVERSE, help="标的范围：equity(个股) / tracked_index(ETF追踪的指数)。")
+    parser.add_argument("--all", action="store_true", help="使用 chan.db 中全部目标 30M 标的。")
+    parser.add_argument("--codes", default=None, help="逗号分隔测试股票/指数列表。")
     parser.add_argument("--industry", default=None)
     parser.add_argument("--begin-time", default="2015-01-01")
     parser.add_argument("--end-time", default=None)
@@ -703,8 +814,8 @@ def parse_args():
     parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE)
     parser.add_argument("--tp-atr-mult", type=float, default=3.5)
     parser.add_argument("--sl-atr-mult", type=float, default=2.1)
-    parser.add_argument("--take-profit", type=float, default=0.05)
-    parser.add_argument("--stop-loss", type=float, default=0.03)
+    parser.add_argument("--take-profit", type=float, default=None, help="默认 equity=0.05, tracked_index=0.025。")
+    parser.add_argument("--stop-loss", type=float, default=None, help="默认 equity=0.03, tracked_index=0.015。")
     parser.add_argument("--model-type", choices=["hgb", "rf", "lgbm"], default="hgb")
     parser.add_argument("--calibration", choices=["none", "platt", "isotonic"], default="none")
     parser.add_argument("--with-market-context", action=argparse.BooleanOptionalAction, default=True)
@@ -716,15 +827,29 @@ def parse_args():
 
 def main():
     args = parse_args()
+    args.take_profit, args.stop_loss = resolve_effective_barriers(
+        args.universe, args.take_profit, args.stop_loss
+    )
+    if args.universe == TRACKED_INDEX_UNIVERSE and not args.industry:
+        args.industry = TRACKED_INDEX_INDUSTRY
+
     if args.all:
-        codes = get_stock_list_from_cache(DB_KL_TYPE, industry=args.industry)
+        if args.industry:
+            codes = _fast_industry_codes(DB_KL_TYPE, args.industry)
+        else:
+            codes = get_stock_list_from_cache(DB_KL_TYPE, industry=args.industry)
     elif args.codes:
         codes = parse_code_list(args.codes)
     else:
         raise ValueError("请传入 --all 或 --codes")
-    print(f"目标股票数: {len(codes)} | model_type={args.model_type} | calibration={args.calibration}", flush=True)
+    print(
+        f"目标标的数: {len(codes)} | universe={args.universe} | model_type={args.model_type} "
+        f"| calibration={args.calibration} | quality_mode={args.quality_mode} "
+        f"| tp={args.take_profit:.3f} sl={args.stop_loss:.3f}",
+        flush=True,
+    )
 
-    groups = ["first", "second"] if args.group == "both" else [args.group]
+    groups = resolve_groups(args.group)
     all_summaries = []
     for grp in groups:
         all_summaries.extend(run_group(grp, codes, args))

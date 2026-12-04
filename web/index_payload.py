@@ -145,10 +145,16 @@ def _latest_scan_results(
 
     run_ids = [detail["runId"] for detail in scan_runs.values()]
     placeholders = ",".join("?" for _ in run_ids)
+    signal_cols = {
+        str(col["name"])
+        for col in conn.execute("PRAGMA table_info(bsp_probability_scan_signals)").fetchall()
+    }
+    has_quality_cols = "quality_probability" in signal_cols and "composite_score" in signal_cols
+    extra_select = ", quality_probability, composite_score" if has_quality_cols else ""
     signal_rows = conn.execute(
         f"""
         SELECT run_id, code, target_group, signal_side, probability,
-               signal_time, price, hit_min_prob
+               signal_time, price, hit_min_prob{extra_select}
         FROM bsp_probability_scan_signals
         WHERE run_id IN ({placeholders})
         ORDER BY probability DESC, signal_time DESC
@@ -162,7 +168,7 @@ def _latest_scan_results(
         by_group = scan_signals.setdefault(code, {})
         if target_group in by_group:
             continue
-        by_group[target_group] = {
+        item_payload: dict[str, Any] = {
             "runId": int(row["run_id"]),
             "signalSide": str(row["signal_side"]),
             "probability": float(row["probability"]),
@@ -170,6 +176,12 @@ def _latest_scan_results(
             "price": float(row["price"]),
             "hitMinProbability": bool(row["hit_min_prob"]),
         }
+        if has_quality_cols:
+            if row["quality_probability"] is not None:
+                item_payload["qualityProbability"] = float(row["quality_probability"])
+            if row["composite_score"] is not None:
+                item_payload["compositeScore"] = float(row["composite_score"])
+        by_group[target_group] = item_payload
     return scan_runs, scan_signals
 
 
@@ -179,8 +191,15 @@ def _stability_models(
 ) -> list[dict[str, Any]]:
     if registry is None or not items:
         return []
+    label_groups = ["first", "second"]
+    has_model_fn = getattr(registry, "has_model", None)
+    if callable(has_model_fn) and (
+        has_model_fn(items[0]["code"], "third", "buy")
+        or has_model_fn(items[0]["code"], "third", "sell")
+    ):
+        label_groups.append("third")
     models = []
-    for label_group in ("first", "second"):
+    for label_group in label_groups:
         for signal_side in ("buy", "sell"):
             try:
                 models.append(

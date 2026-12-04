@@ -28,6 +28,7 @@ from Debug.bsp_probability_scan_common import (
 )
 from Debug.scan_demo8_bsp_probability import CONFIG as FIRST_CONFIG
 from Debug.scan_demo9_bsp_probability import CONFIG as SECOND_CONFIG
+from Debug.scan_demo10_bsp_probability import CONFIG as THIRD_CONFIG
 from Debug.strategy_demo7 import normalize_cache_code
 
 
@@ -59,9 +60,24 @@ SECOND_STABILITY_CONFIG = BspProbabilityScanConfig(
     description="使用 demo9 stability 模型扫描30M二类买卖点的后续保留概率。",
     label_task="stability",
 )
+THIRD_STABILITY_CONFIG = BspProbabilityScanConfig(
+    model_name="demo10_stability",
+    base_model_name=THIRD_CONFIG.model_name,
+    target_group=THIRD_CONFIG.target_group,
+    target_bsp_types=THIRD_CONFIG.target_bsp_types,
+    dependency_bsp_types=THIRD_CONFIG.dependency_bsp_types,
+    main_bs_type=THIRD_CONFIG.main_bs_type,
+    default_buy_model_dir=ROOT_DIR / "Debug" / "model_output" / "strategy_demo10_stability_buy",
+    default_sell_model_dir=ROOT_DIR / "Debug" / "model_output" / "strategy_demo10_stability_sell",
+    default_output_dir=ROOT_DIR / "Debug" / "model_output" / "strategy_demo10_stability_scan",
+    feature_names=THIRD_CONFIG.feature_names,
+    description="使用 demo10 stability 模型扫描30M三类买卖点(3a/3b)的后续保留概率。",
+    label_task="stability",
+)
 CONFIG_BY_TARGET_GROUP: Dict[str, BspProbabilityScanConfig] = {
     FIRST_STABILITY_CONFIG.target_group: FIRST_STABILITY_CONFIG,
     SECOND_STABILITY_CONFIG.target_group: SECOND_STABILITY_CONFIG,
+    THIRD_STABILITY_CONFIG.target_group: THIRD_STABILITY_CONFIG,
 }
 DEFAULT_OUTPUT_DIR = ROOT_DIR / "Debug" / "model_output" / "bsp_probability_stability_scan"
 def resolve_model_dirs(
@@ -96,8 +112,8 @@ def parse_target_groups(value: str) -> List[str]:
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="统一扫描30M一类/二类买卖点 stability 模型概率。")
-    parser.add_argument("--target-group", default="first,second", help="扫描目标组：first、second、first,second 或 all。")
+    parser = argparse.ArgumentParser(description="统一扫描30M一类/二类/三类买卖点 stability + quality 模型概率。")
+    parser.add_argument("--target-group", default="first,second", help="扫描目标组：first、second、third、first,second 或 all。")
     parser.add_argument("--code", default="sz.000001")
     parser.add_argument("--codes", default=None, help="逗号分隔股票列表，传入后覆盖 --code。")
     parser.add_argument("--all", action="store_true", help="从缓存数据库读取所有有30M数据的股票。")

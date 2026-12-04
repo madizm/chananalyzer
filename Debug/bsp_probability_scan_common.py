@@ -293,6 +293,10 @@ def build_scan_chan(config: BspProbabilityScanConfig, code: str, begin_time: str
         from Debug.strategy_demo9 import build_second_chan
 
         return build_second_chan(code, begin_time, end_time)
+    if base_model_name == "demo10":
+        from Debug.strategy_demo10 import build_third_chan
+
+        return build_third_chan(code, begin_time, end_time)
     raise ValueError(f"不支持的模型扫描配置：{config.model_name}")
 
 
@@ -330,6 +334,24 @@ def build_scan_feature(
 
         previous_first_bsp = latest_previous_first_bsp(sorted_bsp_list, bi.idx, target_is_buy)
         return second_bi_feature(
+            final_klus,
+            pos,
+            bi,
+            target_is_buy,
+            previous_bsp,
+            previous_first_bsp,
+            parent_context,
+            child_level_chan,
+            level_chan=level_chan,
+            code=code,
+            decision_time=decision_time,
+        )
+    if base_model_name == "demo10":
+        from Debug.strategy_demo9 import latest_previous_first_bsp
+        from Debug.strategy_demo10 import third_bi_feature
+
+        previous_first_bsp = latest_previous_first_bsp(sorted_bsp_list, bi.idx, target_is_buy)
+        return third_bi_feature(
             final_klus,
             pos,
             bi,

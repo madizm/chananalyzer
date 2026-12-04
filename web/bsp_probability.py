@@ -27,6 +27,10 @@ from Debug.strategy_demo9 import (
     latest_previous_first_bsp,
     second_bi_feature,
 )
+from Debug.strategy_demo10 import (
+    build_third_chan,
+    third_bi_feature,
+)
 from .bsp_signal_identity import build_signal_key
 from .stability_model_registry import DEFAULT_STABILITY_MODEL_REGISTRY
 
@@ -40,6 +44,11 @@ MODEL_GROUPS = {
     "second": {
         "name": "二类",
         "target_types": "2/2s",
+        "dependency_types": {"1", "1p"},
+    },
+    "third": {
+        "name": "三类",
+        "target_types": "3a/3b",
         "dependency_types": {"1", "1p"},
     },
 }
@@ -117,10 +126,10 @@ def _marker_payload(
 ) -> Dict[str, Any]:
     is_buy = signal_side == "buy"
     price = float(klu.low if is_buy else klu.high)
-    label_offset = 0.07 if label_group == "first" else 0.105
+    label_offset = {"first": 0.07, "second": 0.105, "third": 0.14}.get(label_group, 0.105)
     label_price = price - price_span * label_offset if is_buy else price + price_span * label_offset
     prefix = "B" if is_buy else "S"
-    suffix = "1 " if label_group == "first" else "2 "
+    suffix = {"first": "1 ", "second": "2 ", "third": "3 "}.get(label_group, " ")
     color = "#b91c1c" if is_buy else "#15803d"
     signal_time = klu.time.to_str()
     bi_begin_time = ctime_to_str(bi.get_begin_klu().time)
@@ -357,6 +366,90 @@ def _scan_second_group(code: str, begin: str, end: Optional[str], price_span: fl
     return markers, loaded_models
 
 
+def _scan_third_group(code: str, begin: str, end: Optional[str], price_span: float, visible_from, visible_to):
+    parent_dates, parent_context_by_date = build_parent_level_context(code, begin, end)
+    chan = build_third_chan(code, begin, end)
+    markers: List[Dict[str, Any]] = []
+    loaded_models = _describe_group_models(code, "third")
+    seen = set()
+
+    for _ in chan.step_load():
+        pass
+    level_chan = chan[MODEL_LV_IDX]
+    child_level_chan = chan[CHILD_LV_IDX]
+    final_klus = list(level_chan.klu_iter())
+    if not final_klus:
+        return markers, loaded_models
+    pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
+    sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
+
+    for signal_side, target_is_buy in (("buy", True), ("sell", False)):
+        entries = []
+        bsps = target_bsp_by_key(
+            code=code,
+            signal_side=signal_side,
+            sorted_bsp_list=sorted_bsp_list,
+            target_is_buy=target_is_buy,
+            target_bsp_types=set(MODEL_GROUPS["third"]["target_types"].split("/")),
+        )
+        for bsp in sorted(bsps.values(), key=lambda item: int(item.bi.idx)):
+            bi = bsp.bi
+            key = sample_key(code, signal_side, bi)
+            if key in seen:
+                continue
+            entry_klu = bi.get_end_klu()
+            pos = pos_by_idx.get(int(entry_klu.idx))
+            if pos is None:
+                continue
+            seen.add(key)
+            marker_time = int(entry_klu.time.ts)
+            if visible_from is not None and marker_time < visible_from:
+                continue
+            if visible_to is not None and marker_time > visible_to:
+                continue
+            feature = third_bi_feature(
+                final_klus,
+                pos,
+                bi,
+                target_is_buy,
+                latest_previous_bsp(sorted_bsp_list, bi.idx),
+                latest_previous_first_bsp(sorted_bsp_list, bi.idx, target_is_buy),
+                _parent_context(parent_dates, parent_context_by_date, entry_klu),
+                child_level_chan,
+                level_chan=level_chan,
+                code=code,
+                decision_time=entry_klu.time.to_str(),
+            )
+            entries.append((entry_klu, bi, feature))
+        if entries:
+            feature_list = [item[2] for item in entries]
+            probabilities, model_dir, descriptor = _predict_probabilities(
+                code, "third", signal_side, feature_list
+            )
+            quality_pred = DEFAULT_STABILITY_MODEL_REGISTRY.predict_quality(
+                code, "third", signal_side, feature_list
+            )
+            quality_probs = quality_pred.probabilities if quality_pred is not None else [None] * len(entries)
+            loaded_models[signal_side] = descriptor
+            for (entry_klu, bi, feature), probability, quality_prob in zip(entries, probabilities, quality_probs):
+                attributions = DEFAULT_STABILITY_MODEL_REGISTRY.explain(
+                    code, "third", signal_side, feature, top_k=3
+                )
+                markers.append(_marker_payload(
+                    code=code,
+                    klu=entry_klu,
+                    bi=bi,
+                    probability=probability,
+                    signal_side=signal_side,
+                    label_group="third",
+                    price_span=price_span,
+                    model_dir=model_dir,
+                    quality_probability=quality_prob,
+                    attributions=attributions,
+                ))
+    return markers, loaded_models
+
+
 def build_bsp_probability_payload(
     *,
     code: str,
@@ -386,6 +479,11 @@ def build_bsp_probability_payload(
         "first": _scan_first_group,
         "second": _scan_second_group,
     }
+    if (
+        DEFAULT_STABILITY_MODEL_REGISTRY.has_model(model_code, "third", "buy")
+        and DEFAULT_STABILITY_MODEL_REGISTRY.has_model(model_code, "third", "sell")
+    ):
+        scanners["third"] = _scan_third_group
     for label_group, scanner in scanners.items():
         try:
             group_markers, loaded_models = scanner(model_code, begin, end, price_span, visible_from, visible_to)

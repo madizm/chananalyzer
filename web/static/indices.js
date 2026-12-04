@@ -20,13 +20,15 @@ function escapeHtml(value) {
 }
 
 function renderModels(models) {
-  const group = { first: '一类', second: '二类' };
+  const group = { first: '一类', second: '二类', third: '三类' };
   const side = { buy: '买', sell: '卖' };
   const quality = { usable: '可用', weak: '弱', experimental: '实验', error: '异常' };
   elements.models.innerHTML = models.map(model => {
     const auc = Number.isFinite(model.testAuc) ? model.testAuc.toFixed(3) : '--';
+    const csAuc = Number.isFinite(model.dailyCsAuc) ? model.dailyCsAuc.toFixed(3) : null;
     const ap = Number.isFinite(model.averagePrecision) ? model.averagePrecision.toFixed(3) : '--';
-    return `<div class="model"><div class="model-head"><strong>${escapeHtml(group[model.labelGroup] || model.labelGroup)}${escapeHtml(side[model.signalSide] || model.signalSide)}</strong><span class="quality ${escapeHtml(model.qualityStatus)}">${escapeHtml(quality[model.qualityStatus] || model.qualityStatus)}</span></div><div class="metrics"><span>AUC <strong>${auc}</strong></span><span>AP <strong>${ap}</strong></span></div></div>`;
+    const csHtml = csAuc ? `<span>CS <strong>${csAuc}</strong></span>` : '';
+    return `<div class="model"><div class="model-head"><strong>${escapeHtml(group[model.labelGroup] || model.labelGroup)}${escapeHtml(side[model.signalSide] || model.signalSide)}</strong><span class="quality ${escapeHtml(model.qualityStatus)}">${escapeHtml(quality[model.qualityStatus] || model.qualityStatus)}</span></div><div class="metrics"><span>AUC <strong>${auc}</strong></span>${csHtml}<span>AP <strong>${ap}</strong></span></div></div>`;
   }).join('');
 }
 
@@ -51,15 +53,16 @@ function renderScanSignal(signal, groupLabel) {
   if (!signal) return '<span class="muted">--</span>';
   const sideLabel = signal.signalSide === 'buy' ? '买' : '卖';
   const statusClass = signal.hitMinProbability ? 'hit' : 'candidate';
+  const qualityPart = Number.isFinite(signal.qualityProbability) ? ` · 质${(signal.qualityProbability * 100).toFixed(0)}%` : '';
   const title = signal.hitMinProbability ? '达到本批次最低概率阈值' : '候选信号，未达到本批次最低概率阈值';
-  return `<span title="${title}"><span class="scan-signal ${statusClass} ${escapeHtml(signal.signalSide)}"><strong>${groupLabel}${sideLabel}</strong><span class="scan-probability">${(signal.probability * 100).toFixed(1)}%</span></span><span class="scan-time">${escapeHtml(signal.signalTime || '--')}</span></span>`;
+  return `<span title="${title}"><span class="scan-signal ${statusClass} ${escapeHtml(signal.signalSide)}"><strong>${groupLabel}${sideLabel}</strong><span class="scan-probability">${(signal.probability * 100).toFixed(1)}%${qualityPart}</span></span><span class="scan-time">${escapeHtml(signal.signalTime || '--')}</span></span>`;
 }
 
 function renderRows() {
   const items = visibleItems();
   elements.visibleCount.textContent = `(${items.length})`;
   elements.empty.style.display = items.length ? 'none' : 'block';
-  elements.rows.innerHTML = items.map(item => `<tr><td><strong>${escapeHtml(item.name)}</strong></td><td class="code">${escapeHtml(item.code)}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.first, '一')}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.second, '二')}</td><td><span class="coverage"><span class="dot ${item.dayBars ? 'on' : ''}"></span>${item.dayBars.toLocaleString()}</span></td><td><span class="coverage"><span class="dot ${item.minuteBars ? 'on' : ''}"></span>${item.minuteBars.toLocaleString()}</span></td><td class="muted">${escapeHtml(item.latestTime || '--')}</td><td>${item.latestClose == null ? '--' : item.latestClose.toLocaleString(undefined, { maximumFractionDigits: 3 })}</td><td><a class="action" href="${escapeHtml(item.chartUrl)}">查看结构 →</a></td></tr>`).join('');
+  elements.rows.innerHTML = items.map(item => `<tr><td><strong>${escapeHtml(item.name)}</strong></td><td class="code">${escapeHtml(item.code)}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.first, '一')}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.second, '二')}</td><td>${renderScanSignal(item.scanSignals && item.scanSignals.third, '三')}</td><td><span class="coverage"><span class="dot ${item.dayBars ? 'on' : ''}"></span>${item.dayBars.toLocaleString()}</span></td><td><span class="coverage"><span class="dot ${item.minuteBars ? 'on' : ''}"></span>${item.minuteBars.toLocaleString()}</span></td><td class="muted">${escapeHtml(item.latestTime || '--')}</td><td>${item.latestClose == null ? '--' : item.latestClose.toLocaleString(undefined, { maximumFractionDigits: 3 })}</td><td><a class="action" href="${escapeHtml(item.chartUrl)}">查看结构 →</a></td></tr>`).join('');
 }
 
 async function loadDashboard() {
@@ -72,7 +75,8 @@ async function loadDashboard() {
   elements.latest.textContent = payload.summary.latestData || '--';
   const validSignalCount = state.items.filter(item => Object.values(item.scanSignals || {}).some(signal => signal.hitMinProbability)).length;
   elements.scanCount.textContent = validSignalCount.toLocaleString();
-  const runLabels = Object.entries(payload.scanRuns || {}).map(([group, run]) => `${group === 'first' ? '一类' : '二类'}#${run.runId} ${run.filteredCount}/${run.candidateCount}`);
+  const groupNames = { first: '一类', second: '二类', third: '三类' };
+  const runLabels = Object.entries(payload.scanRuns || {}).map(([group, run]) => `${groupNames[group] || group}#${run.runId} ${run.filteredCount}/${run.candidateCount}`);
   elements.scanMeta.textContent = runLabels.length ? `扫描 ${runLabels.join(' · ')}` : '尚无指数扫描批次';
   renderModels(payload.stabilityModels || []);
   renderRows();

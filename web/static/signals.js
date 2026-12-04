@@ -5,6 +5,7 @@ const distributionTitleElement = document.getElementById('distribution-title');
 const distributionElement = document.getElementById('distribution');
 const presetSecondBuyButton = document.getElementById('preset-second-buy');
 const presetFirstQualityButton = document.getElementById('preset-first-quality');
+const presetThirdBuyButton = document.getElementById('preset-third-buy');
 const sideStatsTitleElement = document.getElementById('side-stats-title');
 const sideStatsElement = document.getElementById('side-stats');
 const industryStatsTitleElement = document.getElementById('industry-stats-title');
@@ -447,6 +448,21 @@ if (presetFirstQualityButton) {
     filtersElement.min_prob.value = '0.00';
     filtersElement.min_quality.value = '0.45';
     filtersElement.sort_by.value = 'quality';
+    filtersElement.score_min.value = '';
+    filtersElement.score_max.value = '';
+    selectedBucketIndex = null;
+    void applyFiltersAndReload();
+  });
+}
+
+if (presetThirdBuyButton) {
+  presetThirdBuyButton.addEventListener('click', () => {
+    const thirdRun = runs.find(r => r.target_group === 'third');
+    if (thirdRun) filtersElement.run_id.value = String(thirdRun.id);
+    filtersElement.side.value = 'buy';
+    filtersElement.min_prob.value = '0.60';
+    filtersElement.min_quality.value = '0.30';
+    filtersElement.sort_by.value = 'composite';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';
     selectedBucketIndex = null;
