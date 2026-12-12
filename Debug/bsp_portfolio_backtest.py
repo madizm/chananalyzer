@@ -649,6 +649,7 @@ def run_portfolio_backtest(
     benchmark_bars: Optional[Sequence[Bar]] = None,
     db_path: Path = DEFAULT_DB_PATH,
     industry_by_code: Optional[Dict[str, str]] = None,
+    custom_regime_gate: Optional[Dict[str, bool]] = None,
 ) -> BacktestResult:
     """Execute a chronological, T+1-compliant portfolio simulation over 30M bars.
 
@@ -1228,6 +1229,8 @@ def run_portfolio_backtest(
             if csi_gate and not csi_gate.get(ts, True):
                 allow_regime = False
             if breadth_gate and not breadth_gate.get(ts, True):
+                allow_regime = False
+            if custom_regime_gate is not None and not custom_regime_gate.get(ts, True):
                 allow_regime = False
 
             ranked = sorted(todays_cands, key=lambda c: _rank_key(c, cfg.rank_by), reverse=True)
