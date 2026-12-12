@@ -1,3 +1,4 @@
+const regimeBannerElement = document.getElementById('regime-banner');
 const messageElement = document.getElementById('message');
 const filtersElement = document.getElementById('filters');
 const summaryElement = document.getElementById('summary');
@@ -167,6 +168,36 @@ function renderConceptOptions(selectedConcept) {
     const suffix = item.code_count == null ? '' : ` (${item.code_count})`;
     return `<option value="${item.concept_code}" ${selected}>${item.concept_name}${suffix}</option>`;
   }).join('');
+}
+
+function renderMarketRegime(regime) {
+  if (!regimeBannerElement) return;
+  if (!regime || !regime.available) {
+    regimeBannerElement.style.display = 'none';
+    regimeBannerElement.innerHTML = '';
+    return;
+  }
+  const cls = regime.allow_open ? 'allow' : 'defensive';
+  regimeBannerElement.className = cls;
+  regimeBannerElement.style.display = 'flex';
+  const distText = regime.dist_pct != null ? formatDeltaPct(regime.dist_pct) : '-';
+  const breadthParts = [];
+  if (regime.hot_ratio != null) breadthParts.push(`热点 ${formatPct(regime.hot_ratio)}`);
+  if (regime.ice_ratio != null) breadthParts.push(`冰点 ${formatPct(regime.ice_ratio)}`);
+  const breadthHtml = breadthParts.length
+    ? `<span>宽度(${escapeHtml(regime.breadth_date || '')}): <strong>${breadthParts.join(' / ')}</strong></span>`
+    : '';
+  regimeBannerElement.innerHTML = `
+    <div class="regime-main">
+      <span class="regime-pill ${cls}">${escapeHtml(regime.label || '')}</span>
+      <div class="regime-metrics">
+        <span>${escapeHtml(regime.benchmark_name || '沪深300')} ${escapeHtml(regime.kl_type || '30M')}: <strong>${formatNumber(regime.latest_close, 2)}</strong> vs MA${regime.ma_bars || 40} <strong>${formatNumber(regime.ma_value, 2)}</strong> (${distText})</span>
+        ${breadthHtml}
+        <span>时间: ${escapeHtml(regime.latest_time || '-')}</span>
+      </div>
+    </div>
+    <div class="regime-advice">${escapeHtml(regime.advice || '')}</div>
+  `;
 }
 
 function renderSummary(data) {
@@ -358,6 +389,7 @@ async function loadDashboard() {
   renderRunOptions(data.filters && data.filters.run_id);
   renderIndustryOptions(data.filters && data.filters.industry);
   renderConceptOptions(data.filters && data.filters.concept);
+  renderMarketRegime(data.market_regime);
   renderSummary(data);
   renderStats(data);
   renderSignals(data.signals || []);

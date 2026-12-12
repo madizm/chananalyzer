@@ -117,6 +117,7 @@ def _empty_payload(message: str) -> Dict[str, Any]:
         "runs": [],
         "selected_run": None,
         "summary": {},
+        "market_regime": {"available": False},
         "signals": [],
         "stats": {
             "probability_distribution": [],
@@ -124,6 +125,98 @@ def _empty_payload(message: str) -> Dict[str, Any]:
             "industry_stats": [],
             "concept_stats": [],
         },
+    }
+
+
+def build_market_regime_status(
+    conn: sqlite3.Connection,
+    *,
+    benchmark_code: str = "000300.SH",
+    benchmark_name: str = "沪深300",
+    kl_type: str = "30M",
+    ma_bars: int = 40,
+) -> Dict[str, Any]:
+    """Compute real-time CSI300 30M MA40 regime gate + latest industry breadth context."""
+    if not _table_exists(conn, "kline_data"):
+        return {"available": False}
+    try:
+        rows = conn.execute(
+            """
+            SELECT date, close
+            FROM kline_data
+            WHERE code = ? AND kl_type = ?
+            ORDER BY date DESC
+            LIMIT ?
+            """,
+            (benchmark_code, kl_type, max(1, int(ma_bars))),
+        ).fetchall()
+    except sqlite3.Error:
+        return {"available": False}
+
+    if not rows:
+        return {"available": False}
+
+    closes = [float(r["close"]) for r in rows if r["close"] is not None]
+    if not closes:
+        return {"available": False}
+
+    latest_time = str(rows[0]["date"] or "")
+    latest_close = closes[0]
+    ma_value = sum(closes) / float(len(closes))
+    dist_pct = (latest_close - ma_value) / ma_value if ma_value > 1e-12 else 0.0
+    allow_open = bool(latest_close >= ma_value)
+
+    breadth_date: Optional[str] = None
+    hot_ratio: Optional[float] = None
+    ice_ratio: Optional[float] = None
+    if _table_exists(conn, "industry_breadth_daily"):
+        try:
+            d_row = conn.execute(
+                """
+                SELECT MAX(date) AS max_d
+                FROM industry_breadth_daily
+                WHERE source = 'industry' AND metric = 'price'
+                """
+            ).fetchone()
+            if d_row and d_row["max_d"]:
+                breadth_date = str(d_row["max_d"])
+                b_rows = conn.execute(
+                    """
+                    SELECT short
+                    FROM industry_breadth_daily
+                    WHERE source = 'industry' AND metric = 'price' AND date = ?
+                    """,
+                    (breadth_date,),
+                ).fetchall()
+                vals = [float(r["short"]) for r in b_rows if r["short"] is not None]
+                if vals:
+                    hot_ratio = sum(1 for v in vals if v >= 80.0) / float(len(vals))
+                    ice_ratio = sum(1 for v in vals if v <= 20.0) / float(len(vals))
+        except sqlite3.Error:
+            pass
+
+    return {
+        "available": True,
+        "benchmark_code": benchmark_code,
+        "benchmark_name": benchmark_name,
+        "kl_type": kl_type,
+        "ma_bars": int(ma_bars),
+        "sample_bars": len(closes),
+        "latest_time": latest_time,
+        "latest_close": round(latest_close, 2),
+        "ma_value": round(ma_value, 2),
+        "dist_pct": round(dist_pct, 5),
+        "allow_open": allow_open,
+        "status": "allow" if allow_open else "defensive",
+        "label": "允许开仓（站上30M MA40）" if allow_open else "建议防御（跌破30M MA40）",
+        "advice": (
+            "满足沪深300 30M均线择时门控，可结合「二买精选 / 一买高赔率」择优开仓。"
+            if allow_open
+            else "沪深300位于30M MA40下方，回测显示宜控仓观望或提高质量门槛。"
+        ),
+        "breadth_date": breadth_date,
+        "hot_ratio": round(hot_ratio, 4) if hot_ratio is not None else None,
+        "ice_ratio": round(ice_ratio, 4) if ice_ratio is not None else None,
     }
 
 
@@ -507,6 +600,7 @@ def build_signal_dashboard(
             return _empty_payload("暂无扫描记录。")
         all_signals = _load_signals(conn, int(selected_run["id"]))
         _attach_concepts(conn, all_signals)
+        market_regime = build_market_regime_status(conn)
         runs = list_signal_runs(limit=20, db_path=db_path)["runs"]
 
     has_quality = any(signal.get("quality_probability") is not None for signal in all_signals)
@@ -537,6 +631,7 @@ def build_signal_dashboard(
         "runs": runs,
         "selected_run": selected_run,
         "summary": summary_payload,
+        "market_regime": market_regime,
         "has_quality": has_quality,
         "score_metric": score_metric,
         "signals": filtered,

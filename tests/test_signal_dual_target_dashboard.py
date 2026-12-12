@@ -218,3 +218,47 @@ def test_legacy_db_schema_migration_and_backward_compatibility(tmp_path: Path):
         init_scan_db(conn)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(bsp_probability_scan_signals)").fetchall()}
         assert {"quality_probability", "composite_score", "attributions_json", "top_reasons"}.issubset(cols)
+
+
+def test_market_regime_status_allow_and_defensive_with_breadth(tmp_path: Path):
+    from web.signal_payload import build_market_regime_status
+
+    db_path = tmp_path / "regime.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE kline_data (code TEXT, kl_type TEXT, date TEXT, close REAL)")
+        conn.execute(
+            "CREATE TABLE industry_breadth_daily (date TEXT, source TEXT, sector TEXT, metric TEXT, short REAL)"
+        )
+        # Case 1: below MA -> defensive
+        conn.executemany(
+            "INSERT INTO kline_data VALUES (?, ?, ?, ?)",
+            [
+                ("000300.SH", "30M", f"2026/12/01 {10 + i:02d}:00", 4100.0)
+                for i in range(4)
+            ] + [("000300.SH", "30M", "2026/12/02 15:00", 3900.0)],
+        )
+        conn.executemany(
+            "INSERT INTO industry_breadth_daily VALUES (?, ?, ?, ?, ?)",
+            [
+                ("2026-12-02", "industry", "银行", "price", 15.0),
+                ("2026-12-02", "industry", "半导体", "price", 85.0),
+                ("2026-12-02", "industry", "消费", "price", 10.0),
+                ("2026-12-02", "industry", "医药", "price", 50.0),
+            ],
+        )
+        r_def = build_market_regime_status(conn, ma_bars=5)
+        assert r_def["available"] is True
+        assert r_def["allow_open"] is False
+        assert r_def["status"] == "defensive"
+        assert r_def["latest_close"] == 3900.0
+        assert r_def["ma_value"] == 4060.0
+        assert r_def["hot_ratio"] == 0.25
+        assert r_def["ice_ratio"] == 0.50
+
+        # Case 2: breaks above MA -> allow
+        conn.execute("INSERT INTO kline_data VALUES ('000300.SH', '30M', '2026/12/03 10:00', 4200.0)")
+        r_allow = build_market_regime_status(conn, ma_bars=5)
+        assert r_allow["allow_open"] is True
+        assert r_allow["status"] == "allow"
+        assert r_allow["latest_close"] == 4200.0

@@ -14,6 +14,15 @@
     nav a { color: #2563eb; text-decoration: none; }
     main { padding: 16px 18px 24px; }
     #message { display: none; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #fed7aa; background: #fff7ed; color: #9a3412; border-radius: 6px; font-size: 13px; }
+    #regime-banner { display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid #e5e7eb; font-size: 13px; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    #regime-banner.allow { background: #ecfdf5; border-color: #6ee7b7; color: #065f46; }
+    #regime-banner.defensive { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+    .regime-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .regime-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #fff; }
+    .regime-pill.allow { background: #059669; }
+    .regime-pill.defensive { background: #dc2626; }
+    .regime-metrics { display: flex; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; font-size: 12px; flex-wrap: wrap; }
+    .regime-advice { font-size: 12px; opacity: .9; }
     #filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
     select, input, button { height: 30px; border: 1px solid #d0d7e2; border-radius: 6px; background: #fff; padding: 0 8px; font-size: 13px; }
     input[type="number"] { width: 90px; }
@@ -83,6 +92,7 @@
     </nav>
   </header>
   <main>
+    <div id="regime-banner"></div>
     <div id="message"></div>
     <form id="filters">
       <label>扫描批次 <select name="run_id"></select></label>
@@ -169,6 +179,6 @@
       </div>
     </section>
   </main>
-  <script src="/static/signals.js?v=20261212-01"></script>
+  <script src="/static/signals.js?v=20261212-02"></script>
 </body>
 </html>
