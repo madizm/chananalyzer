@@ -238,11 +238,11 @@
 
 1. **历史样本跨度有限**：目前 `chan.db` 30M 行情主要覆盖 2026 全年（约 11 个月），虽已涵盖 Q2 大涨、9~12 月深跌与 11 月反弹，仍建议后续补齐 2024–2025 年 30M 数据，做跨年度滚动 Walk-Forward 验证。
 2. **定期滚动重训（Walk-Forward Retrain）**：实证表明跨市场状态会引起概率分布漂移（虽然滚动截面分位已大幅缓解此问题），建议每 **1~2 个月**用最新行情滚动重训一次双目标模型，保持特征分裂边界贴合当前市场微观结构。
-3. ~~**流动性池内独立建模**~~（**已完成消融验证并正式上线，见 4.4 节**）：
-   - 专用模型已发布至 `Debug/model_output/strategy_demo8_quality_buy_top800/`，并在 [ModelUniverse.py](file:///D:/workspace-python/chananalyzer/Common/ModelUniverse.py)（`QUALITY_BLEND_MODELS`）与 [bsp_model_core.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_model_core.py)（`BlendedBinaryClassifier`）中完成声明式 **全A + Top800 50/50 概率集成**。
-   - [bsp_probability_scan_common.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_probability_scan_common.py)、[stability_model_registry.py](file:///D:/workspace-python/chananalyzer/web/stability_model_registry.py)、[bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 与 `/signals` 看板均已自动启用 1买 `all+top800` 双模型集成推理与局部归因（2买/3买保持全A单模型，若伴随目录不存在则优雅回退至单模型）。
-4. ~~**行业暴露上限与动态仓位**~~（**已完成实现、消融验证与看板上线，见 4.5 节**）：已在 [bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 固化 `13_top300_first_ind2_atr12`（无门控低回撤版）与 `14_top300_first_ind3_ma40`（MA40 多头门控高夏普版），并在 `/signals` 看板上线「行业上限」筛选与「建议仓位(ATR)」列。
-5. ~~**实盘模拟盘（Paper Trading）跟踪**~~（**已全链路落地并接入盘后定时任务与 `/paper` 看板**）：通过 [bsp_paper_trading.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_paper_trading.py)、[run_paper_trading_step.py](file:///D:/workspace-python/chananalyzer/scripts/run_paper_trading_step.py) 与 [paper_payload.py](file:///D:/workspace-python/chananalyzer/web/paper_payload.py) 在 `chan.db` 中持久化 `paper_accounts / paper_orders / paper_positions / paper_trades / paper_daily_nav` 五张表，并行跟踪三套自动影子账户（含 1买低回撤、1买 MA40、2买 MA40 观察）与一套人工实盘对照账本，内置全市场扫描批次保护与 2 交易日信号新鲜度过滤，自动记录入场滑点、信号 3 日漂移保留率与滚动胜率退化预警。
+3. **流动性池内独立建模与概率集成（已完成代码实现与 P1.1/P1.2 复核，默认回退至全A单模，见 4.4 与 7.4 节）**：
+   - 专用模型已落盘 `Debug/model_output/strategy_demo8_quality_buy_top800/`，声明式多模型集成框架（[ModelUniverse.py](file:///D:/workspace-python/chananalyzer/Common/ModelUniverse.py) `QUALITY_BLEND_MODELS` + [bsp_model_core.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_model_core.py) `BlendedBinaryClassifier`）已完整保留。
+   - 但在 P0 时序修正后的 P1.1 固定对照与 P1.2 8 折不重叠月度 Walk-Forward（170 交易日）中，`top800` 单模拉低日度 CS-AUC（`0.5491` vs `0.5631`）与组合收益，`50/50` 集成相对全A单模无统计显著优势且在 `eod_next_open` MA40 下表现更弱（`-5.05%`）。因此**生产默认已回退为全A单模（`QUALITY_BLEND_MODELS = {}`）**。
+4. **行业暴露上限与动态仓位（已完成实现与看板上线，详见 4.5 与 7.4 节）**：已在 [bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 固化 `13_top300_first_ind2_atr12` 与 `14_top300_first_ind3_ma40`，并在 `/signals` 看板上线「行业上限」筛选与「建议仓位(ATR)」列；其在大盘弱市下确实压低了单行业集中度与绝对回撤，但整体收益与选股 Alpha 仍受限于 P1.3 训练目标错配问题。
+5. **实盘模拟盘（Paper Trading）跟踪（已完成 P0 因果校正并接入盘后定时任务与 `/paper` 看板）**：通过 [bsp_paper_trading.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_paper_trading.py)、[run_paper_trading_step.py](file:///D:/workspace-python/chananalyzer/scripts/run_paper_trading_step.py) 与 [paper_payload.py](file:///D:/workspace-python/chananalyzer/web/paper_payload.py) 持久化五张表，并行跟踪三套自动影子账户与一套人工实盘对照账本，已完成开盘/盘中/收盘三阶段拆分、MA40 严格前根门控、20 日滚动分位对齐及三类时间戳禁盘中回填校验。
 
 ---
 
@@ -280,3 +280,62 @@
 1. **先比较生产集成与全A单模**。已有 `ablation_risk_sizing/risk_sizing_ablation.csv` 的 `Full_OOS_0910_1210` 中，预设 13 对应的全A / 集成收益为 `+5.09% / +1.15%`，最大回撤 `-10.01% / -12.98%`；预设 14 收益为 `+3.24% / +3.26%`，最大回撤 `-2.00% / -4.17%`。该窗口名不是实际结束时间：按当前双目标取交集，最后一条候选为 `2026/12/09 15:00`。修正 P0 后在相同候选、相同风控下重跑全A、Top800、50/50 集成，不凭本轮结果改线上权重。
 2. **隔离模型与仓位贡献**。每个决策时刻固定入选数，在同池内随机置换排名，多种种子重跑，报告实际仓位、扣费收益差及其分布。将已有重叠窗口视为开发集，冻结配置后做不重叠的月度前推测试，按标签实际结束时间清除跨界训练样本，按连续交易日分块估计不确定性。
 3. **最后比较训练目标**。现有一买质量标签为 `TP5% / SL3% / 24根`，预设 13、14 为 `TP12% / SL4% / 浮盈3%后回撤3% / 40根`。固定 HGB 和特征，增加按修正后交易规则生成的单笔净收益目标。主看样本外组合扣费收益、最大回撤和同时刻选股增量，AUC 仅作辅助。
+
+---
+
+### 7.4 P0 修复与 P1.1 / P1.2 实证结果（2026-12-13 落地）
+
+#### (1) P0 全部修复并回归验收（`e4064a3`）
+
+- [bsp_portfolio_backtest.py](../Debug/bsp_portfolio_backtest.py) 与 [bsp_paper_trading.py](../Debug/bsp_paper_trading.py) 严格拆分 **Phase 1 开盘 → Phase 2 盘中 → Phase 3 收盘**，开盘容量改用严格早于执行根的前 8 根 30M 均成交额；模拟盘 MA40 仅读取严格 `< ts` 的已完成指数根，并直接复用 `_filter_candidates_by_rolling_percentile` 统一 20 交易日滚动分位与首次可见去重。
+- [bsp_probability_scan_common.py](../Debug/bsp_probability_scan_common.py) 与 `bsp_probability_scan_signals` / `paper_orders` 分存 **`bi_end_time / first_confirmed_time / scan_time`**；新增 `exec_mode="eod_next_open"` 专门回测「18:30 盘后快照 → 次日开盘」，禁止回填当日盘中成交。回归测试 [test_p0_causality_and_timing.py](../tests/test_p0_causality_and_timing.py) 及全套 111 项单测全部通过。
+
+#### (2) P1.1 固定对照：全A vs Top800 vs 50/50 集成（共同 OOS `2026/09/10 ~ 2026/12/09`，70,456 条）
+
+脚本：[run_p1_verification.py](../scripts/run_p1_verification.py)，输出 `Debug/model_output/p1_verification/p1_1_oos_fixed_comparison.csv`。
+
+| 执行口径 | 预设 | `all`（全A单模） | `top800`（池内单模） | `blend_50_50`（集成） |
+|---|---|---|---|---|
+| `next_open`（盘中 30M） | `11_top300_roll05` | `+1.11%` / MDD `-13.63%` / Sharpe `+0.31` | `+3.11%` / MDD `-16.38%` / Sharpe `+0.53` | `-2.03%` / MDD `-16.84%` / Sharpe `-0.07` |
+| `next_open`（盘中 30M） | `13_top300_ind2_atr12` | **`+2.86%` / MDD `-9.76%` / Sharpe `+0.61`** | `+1.12%` / MDD `-12.63%` / Sharpe `+0.31` | `-2.33%` / MDD `-12.81%` / Sharpe `-0.30` |
+| `next_open`（盘中 30M） | `14_top300_ind3_ma40` | **`+3.24%` / MDD `-2.00%` / Sharpe `+2.11`** | `+1.52%` / MDD `-5.08%` / Sharpe `+0.57` | `+3.26%` / MDD `-4.18%` / Sharpe `+1.35` |
+| `eod_next_open`（18:30→次日开） | `11_top300_roll05` | `-11.60%` / MDD `-22.54%` | `-1.44%` / MDD `-16.94%` | `-2.39%` / MDD `-19.18%` |
+| `eod_next_open`（18:30→次日开） | `13_top300_ind2_atr12` | `-9.58%` / MDD `-22.66%` | `-0.06%` / MDD `-13.56%` | `-5.35%` / MDD `-16.79%` |
+| `eod_next_open`（18:30→次日开） | `14_top300_ind3_ma40` | **`+1.63%` / MDD `-2.07%` / Sharpe `+1.06`** | `-3.02%` / MDD `-4.15%` / Sharpe `-1.57` | `+0.99%` / MDD `-3.29%` / Sharpe `+0.59` |
+
+#### (3) P1.2 不重叠 8 折月度 Walk-Forward（`2026-04-01 ~ 2026-12-09`，170 交易日，按标签实际结束时间 `window_close_time < fold_start` 精确清除）
+
+- **Top300 拼接样本外诊断（`n = 11,334`）**：
+  - `all`：日度 CS-AUC **`0.5631`**（8 折中 6 折 > 0.50），滚动 Top5% 命中率 `34.48%` vs 同时刻基线 `34.25%`（`+0.23pp`）。
+  - `top800`：日度 CS-AUC **`0.5491`**，滚动 Top5% 命中率 `38.68%` vs `37.29%`（`+1.39pp`）。
+  - `blend_50_50`：日度 CS-AUC **`0.5587`**，滚动 Top5% 命中率 `37.43%` vs `36.20%`（`+1.23pp`）。
+- **拼接 8 个月组合回测（同期沪深 300 `-11.20%`）与 5 交易日分块 Bootstrap 差异检验**：
+
+| 执行口径 | 预设 | `all` 收益 / MDD | `top800` 收益 / MDD | `blend_50_50` 收益 / MDD | `blend - all`（95% 分块 CI / `P>0`） |
+|---|---|---|---|---|---|
+| `next_open` | `11_top300_roll05` | `-7.36%` / `-20.66%` | `-13.69%` / `-23.59%` | `-4.91%` / `-19.36%` | `+2.45%`（`[-9.81%, +13.81%]` / `0.69`） |
+| `next_open` | `13_top300_ind2_atr12` | `-6.56%` / `-17.55%` | `-14.98%` / `-23.53%` | `-3.02%` / `-14.52%` | `+3.53%`（`[-8.18%, +14.64%]` / `0.75`） |
+| `next_open` | `14_top300_ind3_ma40` | `-13.62%` / `-13.84%` | `-15.94%` / `-17.17%` | `-12.09%` / `-13.35%` | `+1.53%`（`[-5.35%, +7.75%]` / `0.69`） |
+| `eod_next_open` | `11_top300_roll05` | `-16.81%` / `-27.43%` | `-18.61%` / `-27.45%` | `-14.41%` / `-26.75%` | `+2.41%`（`[-13.55%, +19.57%]` / `0.62`） |
+| `eod_next_open` | `13_top300_ind2_atr12` | `-15.34%` / `-24.24%` | `-20.38%` / `-28.75%` | `-12.86%` / `-24.27%` | `+2.48%`（`[-11.38%, +18.24%]` / `0.64`） |
+| `eod_next_open` | `14_top300_ind3_ma40` | **`-0.68%` / `-6.97%`** | `-16.35%` / `-19.71%` | `-5.73%` / `-12.77%` | `-5.05%`（`[-14.31%, +2.94%]` / `0.12`；`t800 - all = -15.67%`, `P>0=0.01`） |
+
+- **同时刻固定入选数 20 种子随机置换消融（剥离仓位与冰点择时，仅看纯选股净收益差 `ML - Perm`）**：
+
+| 窗口 / 口径 | 预设（`all` 单模） | ML 净收益（仓位） | 随机置换均值 ± 标准差（仓位） | 纯选股净 Alpha | 置换 `p` 值 |
+|---|---|---|---|---:|---:|
+| OOS 3个月 / `next_open` | `11_top300_roll05` | `+1.11%`（31.2%） | `+4.23% ± 3.80%`（32.5%） | `-3.12%` | `0.809` |
+| OOS 3个月 / `next_open` | `13_top300_ind2_atr12` | `+2.86%`（28.0%） | `+4.46% ± 3.42%`（31.4%） | `-1.60%` | `0.667` |
+| OOS 3个月 / `next_open` | `14_top300_ind3_ma40` | `+3.24%`（7.1%） | `+2.39% ± 1.42%`（7.0%） | `+0.85%` | `0.381` |
+| OOS 3个月 / `eod_next_open` | `14_top300_ind3_ma40` | `+1.63%`（6.1%） | `+1.70% ± 1.51%`（5.8%） | `-0.07%` | `0.571` |
+| WF 8个月 / `next_open` | `11_top300_roll05` | `-7.36%`（23.8%） | **`+7.88% ± 6.04%`**（28.0%） | **`-15.24%`** | **`1.000`** |
+| WF 8个月 / `next_open` | `13_top300_ind2_atr12` | `-6.56%`（22.6%） | **`+2.23% ± 4.56%`**（27.6%） | **`-8.79%`** | **`1.000`** |
+| WF 8个月 / `next_open` | `14_top300_ind3_ma40` | `-13.62%`（9.0%） | `-10.45% ± 2.79%`（11.1%） | `-3.17%` | `0.857` |
+| WF 8个月 / `eod_next_open` | `11_top300_roll05` | `-16.81%`（17.1%） | `-12.63% ± 5.19%`（22.3%） | `-4.18%` | `0.857` |
+| WF 8个月 / `eod_next_open` | `14_top300_ind3_ma40` | `-0.68%`（7.0%） | `-1.99% ± 4.22%`（9.9%） | `+1.31%` | `0.429` |
+
+#### (4) 核心结论与下一步（直指 P1.3）
+
+1. **生产模型决策**：`top800` 单模在 8 个月不重叠前推中全面落后于 `all`，`50/50` 集成的所有 5 日分块 Bootstrap 95% 置信区间均跨零且在 18:30 盘后 MA40 预设下弱于全A单模，**已将 `Common/ModelUniverse.py::QUALITY_BLEND_MODELS` 正式回退为全A单模**。
+2. **关键根因发现（目标-规则严重错配）**：在 8 个月（170 交易日）严格不重叠前推中，全A单模在其自身训练标签（`TP5% / SL3% / 24根`）上具有正向日度 CS-AUC（`0.5631`），但一放入 **`TP12% / SL4% / 移动止盈3% / 40根`** 规则下，锁定同时刻入选数后的纯选股 Alpha 竟然**显著为负**（`11` 预设 `-15.24%, p=1.000`，`13` 预设 `-8.79%, p=1.000`）！这表明现模型筛出的是适合短周期快反弹（`TP5/SL3`）的高波动超跌股，反而与宽幅趋势移动止盈（`TP12/trail3/40根`）格格不入。
+3. **下一步必做 P1.3**：先对照验证「现有模型配 `TP5/SL3/24根` 原规则」vs「按 `TP12/SL4/trail3/40根` 修正后交易规则重造单笔净收益回归/分类目标重新训练」，检验标签与执行规则对齐后能否把同时刻置换选股 Alpha 真正转正。

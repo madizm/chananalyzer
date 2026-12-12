@@ -41,17 +41,13 @@ QUALITY_MODEL_DIRECTORIES = {
 }
 
 # Optional multi-model quality probability ensembles: `{(group, side): ((dir_name, weight), ...)}`.
-# When all component model directories exist on disk, inference & OOS backtest automatically blend
-# their predicted probabilities; if a companion directory is absent (e.g. in isolated unit tests),
-# callers gracefully fall back to the primary directory in `QUALITY_MODEL_DIRECTORIES`.
-QUALITY_BLEND_MODELS = {
-    EQUITY_UNIVERSE: {
-        ("first", "buy"): (
-            ("strategy_demo8_quality_buy", 0.5),
-            ("strategy_demo8_quality_buy_top800", 0.5),
-        ),
-    },
-}
+# Kept empty by default after P1.1 / P1.2 post-P0 verification (`scripts/run_p1_verification.py`):
+# across 8 non-overlapping monthly Walk-Forward folds (`2026-04 ~ 2026-12/09`, 170 trading days),
+# `top800` standalone degraded daily CS-AUC (`0.5491` vs `0.5631`) and portfolio returns across
+# presets, while `50/50 blend` showed no statistically significant lift over full-market `all`
+# (all 5-day block-bootstrap 95% CIs straddled 0, and `eod_next_open` MA40 degraded `-5.05%`).
+# Keep `resolve_quality_blend_specs` & `BlendedBinaryClassifier` intact for future validated blends.
+QUALITY_BLEND_MODELS: dict[str, dict[tuple[str, str], tuple[tuple[str, float], ...]]] = {}
 
 
 def resolve_quality_blend_specs(

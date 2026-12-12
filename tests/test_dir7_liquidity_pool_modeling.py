@@ -223,7 +223,19 @@ def test_blended_binary_classifier_projects_features_and_explains():
     assert pos["feat_a"] == pytest.approx(0.1, abs=1e-4)
 
 
-def test_registry_and_scanner_auto_blend_first_buy_and_fallback(tmp_path: Path):
+def test_registry_and_scanner_auto_blend_first_buy_and_fallback(tmp_path: Path, monkeypatch):
+    from Common.ModelUniverse import EQUITY_UNIVERSE, QUALITY_BLEND_MODELS
+
+    monkeypatch.setitem(
+        QUALITY_BLEND_MODELS,
+        EQUITY_UNIVERSE,
+        {
+            ("first", "buy"): (
+                ("strategy_demo8_quality_buy", 0.5),
+                ("strategy_demo8_quality_buy_top800", 0.5),
+            )
+        },
+    )
     m_all = _LinearFeatureProbModel(col_idx=0, slope=0.2, bias=0.3)
     m_top = _LinearFeatureProbModel(col_idx=0, slope=0.2, bias=0.7)
     _write_quality_dir(
@@ -273,7 +285,19 @@ def test_registry_and_scanner_auto_blend_first_buy_and_fallback(tmp_path: Path):
     assert attr["positive"][0]["deltaProb"] == pytest.approx(0.1, abs=1e-4)
 
 
-def test_portfolio_backtest_oos_loader_blends_companion_scores(tmp_path: Path):
+def test_portfolio_backtest_oos_loader_blends_companion_scores(tmp_path: Path, monkeypatch):
+    from Common.ModelUniverse import EQUITY_UNIVERSE, QUALITY_BLEND_MODELS
+
+    monkeypatch.setitem(
+        QUALITY_BLEND_MODELS,
+        EQUITY_UNIVERSE,
+        {
+            ("first", "buy"): (
+                ("strategy_demo8_quality_buy", 0.5),
+                ("strategy_demo8_quality_buy_top800", 0.5),
+            )
+        },
+    )
     m = _LinearFeatureProbModel(col_idx=0, slope=0.0, bias=0.5)
     row_s = "2026/10/10 10:00,2026/10/10 10:00,2026/10/10 10:00,000001,10,10,2026/10/09 10:00,2026/10/10 10:00,down,10.0,1,point_in_time_stability,as_of,0.80,stable_bsp"
     row_q1 = "2026/10/10 10:00,2026/10/10 10:00,2026/10/10 10:00,000001,10,10,2026/10/09 10:00,2026/10/10 10:00,down,10.0,1,point_in_time_quality,as_of,0.40,quality_take_profit"
