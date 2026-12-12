@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from Debug.bsp_paper_trading import (
+    close_paper_position,
+    record_manual_fill,
+    skip_paper_order,
+    step_all_paper_accounts,
+)
 from .breadth_payload import METRICS, build_amount_share_payload, build_breadth_payload
 from .rps_payload import build_rps_pool_payload
 from .chart_payload import build_chart_request, build_payload, payload_cache
 from .index_payload import build_index_dashboard
+from .paper_payload import build_paper_dashboard
 from .sequence_payload import build_sequence_dashboard, list_sequence_runs
 from .signal_payload import build_signal_dashboard, list_signal_runs
 
@@ -55,6 +62,11 @@ def indices_payload():
 @app.get("/signals", include_in_schema=False)
 def signals_page():
     return FileResponse(STATIC_DIR / "signals.html")
+
+
+@app.get("/paper", include_in_schema=False)
+def paper_page():
+    return FileResponse(STATIC_DIR / "paper.html")
 
 
 @app.get("/sequence", include_in_schema=False)
@@ -217,3 +229,72 @@ def sequence_latest(
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"读取 BSP 序列扫描结果失败: {exc}") from exc
+
+
+@app.get("/api/paper/dashboard")
+def paper_dashboard(
+    account_id: str | None = Query(None, description="模拟盘账户ID，不传则默认首个账户"),
+):
+    try:
+        return build_paper_dashboard(account_id=account_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取模拟盘看板失败: {exc}") from exc
+
+
+@app.post("/api/paper/step")
+def paper_step(payload: dict | None = Body(default=None)):
+    try:
+        body = payload or {}
+        acc_id = body.get("account_id")
+        ingest = bool(body.get("ingest_signals", True))
+        results = step_all_paper_accounts(account_id=acc_id, ingest_signals=ingest)
+        return {"ok": True, "results": results}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"推进模拟盘失败: {exc}") from exc
+
+
+@app.post("/api/paper/orders/{order_id}/fill")
+def paper_order_fill(order_id: int, payload: dict = Body(...)):
+    try:
+        fill_price = float(payload["fill_price"])
+        shares = float(payload["shares"]) if payload.get("shares") not in (None, "") else None
+        fill_time = str(payload.get("fill_time") or "").strip() or None
+        res = record_manual_fill(order_id, fill_price=fill_price, shares=shares, fill_time=fill_time)
+        return {"ok": True, **res}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"录入成交失败: {exc}") from exc
+
+
+@app.post("/api/paper/orders/{order_id}/skip")
+def paper_order_skip(order_id: int, payload: dict | None = Body(default=None)):
+    try:
+        reason = str((payload or {}).get("reason") or "人工跳过")
+        res = skip_paper_order(order_id, reason=reason)
+        return {"ok": True, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"跳过挂单失败: {exc}") from exc
+
+
+@app.post("/api/paper/positions/{position_id}/close")
+def paper_position_close(position_id: int, payload: dict = Body(...)):
+    try:
+        exit_price = float(payload["exit_price"])
+        exit_time = str(payload.get("exit_time") or "").strip() or None
+        exit_reason = str(payload.get("exit_reason") or "manual_close")
+        res = close_paper_position(
+            position_id,
+            exit_price=exit_price,
+            exit_time=exit_time,
+            exit_reason=exit_reason,
+        )
+        return {"ok": True, **res}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"平仓失败: {exc}") from exc

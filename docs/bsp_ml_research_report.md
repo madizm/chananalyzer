@@ -19,7 +19,7 @@
         │     └─ 盈利质量概率 P(quality)：A股 T+1 + 真实缺口/跌停/18bp成本约束下 Triple-Barrier 是否先触及止盈
         ├─ 单样本局部归因 (Local Attribution)：实时输出加分/扣分 Top 因子
         ├─ 因果流动性池 + 滚动截面质量分位 + 沪深300 30M MA40 择时门控
-        └─ A股 T+1 组合回测引擎 & /signals、/indices 看板
+        └─ A股 T+1 组合回测引擎 & /signals、/indices、/paper 看板
 ```
 
 ---
@@ -185,7 +185,8 @@
 ## 5. 日常实盘与研究使用指南
 
 ### 5.1 盘后定时扫描与看板复盘
-- 每日 18:30 运行 [run_daily_1830.bat](file:///D:/workspace-python/chananalyzer/scripts/run_daily_1830.bat)（自动同步行情并扫描股票 + 119 跟踪指数的 1/2/3 类买卖点）。
+- 每日 18:30 运行 [run_daily_1830.bat](file:///D:/workspace-python/chananalyzer/scripts/run_daily_1830.bat)（自动同步行情 → 扫描股票与 119 跟踪指数的 1/2/3 类买卖点 → 自动幂等推进 Paper Trading 模拟盘）。
+- 打开 `/paper` 模拟盘看板：并行跟踪 `top300_ind2_atr12`（1买全天候低回撤影子组合）、`top300_ind3_ma40`（1买 MA40 多头门控影子组合）、`second_ma40_watch`（2买顺势观察账户）与 `manual_live`（人工实盘对照账本），内置全市场批次校验（`scan_code_count >= 1000`）与近 2 交易日信号时效过滤，支持直接录入实盘成交/平仓价并审计滑点与 3 日漂移保留率。
 - 打开 `/signals` 看板：
   1. **先看顶部沪深300 30M MA40 状态条**：
      - **绿色（站上 MA40）**：偏多环境，点击 **`大盘一买Top5%`**（Top300 大盘池 + 质量 Top5% 截面分位）或 **`二买精选`**（`S>=85% & Q>=40%`），止盈采用**移动止盈（浮盈 +3% 启动、回撤 3% 止盈，上限 +12%，止损 -4%）**。
@@ -221,6 +222,11 @@
   --max-per-industry 2 --max-industry-weight 0.20 `
   --position-sizing atr_inverse --atr-min-weight 0.04 --atr-max-weight 0.12 `
   --take-profit 0.12 --stop-loss 0.04 --trailing-stop 0.03 --trailing-activate 0.03 --horizon-bars 40
+# 推进模拟盘至最新30M行情、同步最新扫描挂单并打印状态
+.\.venv\Scripts\python.exe scripts/run_paper_trading_step.py --step --status
+
+# 人工实盘成交校对示例（录入某条 pending 订单的实际成交价与股数）
+.\.venv\Scripts\python.exe scripts/run_paper_trading_step.py --record-fill 1 --fill-price 48.35 --shares 1900
 ```
 
 ---
@@ -233,4 +239,4 @@
    - 专用模型已发布至 `Debug/model_output/strategy_demo8_quality_buy_top800/`，并在 [ModelUniverse.py](file:///D:/workspace-python/chananalyzer/Common/ModelUniverse.py)（`QUALITY_BLEND_MODELS`）与 [bsp_model_core.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_model_core.py)（`BlendedBinaryClassifier`）中完成声明式 **全A + Top800 50/50 概率集成**。
    - [bsp_probability_scan_common.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_probability_scan_common.py)、[stability_model_registry.py](file:///D:/workspace-python/chananalyzer/web/stability_model_registry.py)、[bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 与 `/signals` 看板均已自动启用 1买 `all+top800` 双模型集成推理与局部归因（2买/3买保持全A单模型，若伴随目录不存在则优雅回退至单模型）。
 4. ~~**行业暴露上限与动态仓位**~~（**已完成实现、消融验证与看板上线，见 4.5 节**）：已在 [bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 固化 `13_top300_first_ind2_atr12`（无门控低回撤版）与 `14_top300_first_ind3_ma40`（MA40 多头门控高夏普版），并在 `/signals` 看板上线「行业上限」筛选与「建议仓位(ATR)」列。
-5. **实盘模拟盘（Paper Trading）跟踪**：结合 `Debug/bsp_dynamic_monitor.py` 或盘后信号日志，持续记录实盘成交滑点、信号漂移与理论回测的偏差，形成最终实盘闭环。
+5. ~~**实盘模拟盘（Paper Trading）跟踪**~~（**已全链路落地并接入盘后定时任务与 `/paper` 看板**）：通过 [bsp_paper_trading.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_paper_trading.py)、[run_paper_trading_step.py](file:///D:/workspace-python/chananalyzer/scripts/run_paper_trading_step.py) 与 [paper_payload.py](file:///D:/workspace-python/chananalyzer/web/paper_payload.py) 在 `chan.db` 中持久化 `paper_accounts / paper_orders / paper_positions / paper_trades / paper_daily_nav` 五张表，并行跟踪三套自动影子账户（含 1买低回撤、1买 MA40、2买 MA40 观察）与一套人工实盘对照账本，内置全市场扫描批次保护与 2 交易日信号新鲜度过滤，自动记录入场滑点、信号 3 日漂移保留率与滚动胜率退化预警。

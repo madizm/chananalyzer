@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>实盘模拟盘跟踪看板</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: #f6f8fb; color: #172033; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; background: #fff; border-bottom: 1px solid #e5e7eb; }
+    h1 { margin: 0; font-size: 18px; line-height: 1.2; }
+    nav { display: flex; gap: 12px; font-size: 13px; }
+    nav a { color: #2563eb; text-decoration: none; }
+    nav a.active { font-weight: 700; color: #0f172a; }
+    main { padding: 16px 18px 28px; max-width: 1600px; margin: 0 auto; }
+    #message { display: none; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #fed7aa; background: #fff7ed; color: #9a3412; border-radius: 6px; font-size: 13px; }
+    #retrain-alert { display: none; margin-bottom: 12px; padding: 10px 14px; border: 1px solid #fca5a5; background: #fef2f2; color: #991b1b; border-radius: 6px; font-size: 13px; font-weight: 600; }
+    #regime-banner { display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid #e5e7eb; font-size: 13px; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    #regime-banner.allow { background: #ecfdf5; border-color: #6ee7b7; color: #065f46; }
+    #regime-banner.defensive { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+    .regime-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .regime-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #fff; }
+    .regime-pill.allow { background: #059669; }
+    .regime-pill.defensive { background: #dc2626; }
+    .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .account-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .acc-tab { border: 1px solid #cbd5e1; background: #fff; color: #1e293b; border-radius: 8px; padding: 8px 12px; cursor: pointer; text-align: left; min-width: 210px; }
+    .acc-tab:hover { border-color: #2563eb; background: #eff6ff; }
+    .acc-tab.active { border-color: #2563eb; background: #eff6ff; box-shadow: 0 0 0 1px #2563eb; }
+    .acc-tab-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .acc-tab-sub { font-size: 12px; color: #64748b; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .mode-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
+    .mode-badge.auto { background: #dbeafe; color: #1d4ed8; }
+    .mode-badge.manual { background: #fef3c7; color: #92400e; }
+    .actions { display: flex; gap: 8px; align-items: center; }
+    button.btn { height: 32px; border: 1px solid #2563eb; background: #2563eb; color: #fff; border-radius: 6px; padding: 0 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.btn.secondary { border-color: #cbd5e1; background: #fff; color: #1e293b; }
+    button.btn.sm { height: 24px; padding: 0 8px; font-size: 12px; }
+    button.btn.danger { border-color: #dc2626; background: #dc2626; color: #fff; }
+    button.btn:disabled { opacity: .55; cursor: not-allowed; }
+    .acc-desc { font-size: 12px; color: #475569; margin-bottom: 12px; background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px 12px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr)); gap: 8px; margin-bottom: 14px; }
+    .kpi { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 12px; }
+    .kpi-label { color: #64748b; font-size: 12px; }
+    .kpi-value { margin-top: 5px; font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .kpi-sub { margin-top: 2px; font-size: 11px; color: #64748b; font-variant-numeric: tabular-nums; }
+    .pos-num { color: #b91c1c; }
+    .neg-num { color: #15803d; }
+    .panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; margin-bottom: 14px; overflow: hidden; }
+    .panel-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #e5e7eb; font-weight: 700; font-size: 14px; }
+    .panel-sub { font-size: 12px; font-weight: 400; color: #64748b; }
+    .chart-box { padding: 12px; }
+    .table-wrap { overflow-x: auto; max-height: 420px; overflow-y: auto; }
+    table.data { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    table.data th, table.data td { padding: 8px 10px; border-bottom: 1px solid #eef2f7; text-align: left; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    table.data th { background: #f8fafc; color: #475569; font-weight: 700; position: sticky; top: 0; }
+    .pill { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .pill.ok { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+    .pill.warn { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+    .pill.bad { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+    .pill.muted { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+    .chart-link { color: #2563eb; text-decoration: none; font-weight: 600; }
+    .stock-name { display: flex; flex-direction: column; gap: 1px; text-decoration: none; }
+    .stock-code { font-size: 11px; color: #64748b; }
+    .reason-cell { max-width: 280px; white-space: normal !important; font-size: 11.5px; color: #475569; }
+    .empty-row { text-align: center !important; color: #94a3b8; padding: 18px !important; }
+    @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(3, minmax(110px, 1fr)); } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>实盘模拟盘（Paper Trading）跟踪看板</h1>
+    <nav>
+      <a href="/signals">模型信号</a>
+      <a href="/paper" class="active">模拟盘</a>
+      <a href="/indices">指数信号</a>
+      <a href="/chart">在线画图</a>
+      <a href="/breadth">行业轮动</a>
+      <a href="/rps">三线红</a>
+    </nav>
+  </header>
+  <main>
+    <div id="regime-banner"></div>
+    <div id="retrain-alert"></div>
+    <div id="message"></div>
+
+    <div class="toolbar">
+      <div class="account-tabs" id="account-tabs"></div>
+      <div class="actions">
+        <button type="button" class="btn" id="btn-step">立即推进最新行情 & 同步信号</button>
+        <button type="button" class="btn secondary" id="btn-refresh">刷新</button>
+      </div>
+    </div>
+
+    <div class="acc-desc" id="account-desc"></div>
+    <section class="kpi-grid" id="kpi-grid"></section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <span>净值 vs 沪深300 基准曲线</span>
+        <span class="panel-sub" id="nav-legend"></span>
+      </div>
+      <div class="chart-box" id="nav-chart"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <span>待执行挂单（Pending Orders）</span>
+        <span class="panel-sub" id="pending-count"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data">
+          <thead>
+            <tr>
+              <th>订单#</th>
+              <th>标的</th>
+              <th>行业</th>
+              <th>信号时间</th>
+              <th>信号价</th>
+              <th>融合质量 Q</th>
+              <th>稳定 S</th>
+              <th>ATR14% / 建议仓位</th>
+              <th>建议股数</th>
+              <th>核心归因</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="pending-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <span>当前持仓与风控监控（Open Positions）</span>
+        <span class="panel-sub" id="positions-count"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data">
+          <thead>
+            <tr>
+              <th>标的</th>
+              <th>行业</th>
+              <th>开仓时间</th>
+              <th>成本 / 现价</th>
+              <th>股数 / 市值</th>
+              <th>浮盈 / 收益率</th>
+              <th>T+1 状态</th>
+              <th>止损 / 移动止盈 / 止盈</th>
+              <th>持有 Bar</th>
+              <th>漂移审计</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="positions-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <span>历史已平仓台账 & 滑点/漂移审计（Closed Trades）</span>
+        <span class="panel-sub" id="trades-count"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data">
+          <thead>
+            <tr>
+              <th>标的</th>
+              <th>行业</th>
+              <th>开仓 → 平仓</th>
+              <th>入场价 → 离场价</th>
+              <th>股数</th>
+              <th>净盈亏 / 净收益率</th>
+              <th>费用</th>
+              <th>入场滑点</th>
+              <th>持有 Bar</th>
+              <th>退出原因</th>
+              <th>信号保留</th>
+            </tr>
+          </thead>
+          <tbody id="trades-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <span>近期订单执行与风控拦截日志（Recent Orders）</span>
+        <span class="panel-sub" id="recent-orders-count"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data">
+          <thead>
+            <tr>
+              <th>订单#</th>
+              <th>标的</th>
+              <th>行业</th>
+              <th>信号时间</th>
+              <th>质量 Q</th>
+              <th>状态</th>
+              <th>原因 / 成交明细</th>
+              <th>入场滑点</th>
+            </tr>
+          </thead>
+          <tbody id="recent-orders-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <script src="/static/paper.js?v=20261212-01"></script>
+</body>
+</html>

@@ -27,5 +27,11 @@ if errorlevel 1 (
     exit /b %errorlevel%
 )
 
+python .\scripts\run_paper_trading_step.py --step >> "%LOG_FILE%" 2>&1
+if errorlevel 1 (
+    echo [%date% %time%] run_paper_trading_step.py failed, exit code %errorlevel% >> "%LOG_FILE%"
+    exit /b %errorlevel%
+)
+
 echo [%date% %time%] Finished successfully >> "%LOG_FILE%"
 exit /b 0
