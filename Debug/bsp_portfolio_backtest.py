@@ -121,6 +121,16 @@ class BacktestConfig:
     liquidity_top_n: Optional[int] = None  # e.g. 300 or 800 most liquid stocks by trailing daily turnover
     liquidity_lookback_days: int = 20
     min_avg_daily_amount_yuan: float = 0.0
+    # Single-industry concentration limits
+    max_positions_per_industry: Optional[int] = None  # e.g. 2 limits concurrent holdings per industry
+    max_industry_weight: Optional[float] = None  # e.g. 0.25 limits single-industry equity weight
+    # Dynamic position sizing ("equal" | "atr_inverse")
+    position_sizing_mode: str = "equal"
+    atr_period: int = 14
+    atr_target_risk_pct: Optional[float] = None  # explicit 1-ATR risk budget; defaults to pos_pct * atr_ref_pct
+    atr_ref_pct: float = 0.018  # reference 30M ATR14% (~Top300 median) when atr_target_risk_pct is None
+    atr_min_position_pct: float = 0.03
+    atr_max_position_pct: float = 0.15
     allow_pyramid: bool = False
     enable_sell_bsp_exit: bool = False
     sell_exit_groups: Tuple[str, ...] = ("first", "second", "third")
@@ -153,6 +163,9 @@ class _Position:
     bars_held: int = 0
     pending_sell_group: Optional[str] = None
     had_t1_block: bool = False
+    industry: str = ""
+    entry_atr_pct: Optional[float] = None
+    target_weight: Optional[float] = None
 
 
 @dataclass
@@ -175,6 +188,9 @@ class TradeRecord:
     quality_prob: float
     composite_score: float
     exit_reason: str
+    industry: str = ""
+    entry_atr_pct: Optional[float] = None
+    position_weight: Optional[float] = None
 
 
 @dataclass
@@ -272,6 +288,100 @@ def _passes_buy_thresholds(cand: SignalCandidate, cfg: BacktestConfig) -> bool:
 
 def _build_bar_map(bars: Sequence[Bar]) -> Dict[str, Bar]:
     return {bar.time: bar for bar in bars}
+
+
+def compute_atr_position_weight(
+    atr_pct: Optional[float],
+    *,
+    base_pos_pct: float = 0.10,
+    atr_target_risk_pct: Optional[float] = None,
+    atr_ref_pct: float = 0.018,
+    atr_min_position_pct: float = 0.03,
+    atr_max_position_pct: float = 0.15,
+) -> float:
+    """Compute bounded inverse-volatility target weight from causal ATR%.
+
+    When `atr_target_risk_pct` is None, derives risk budget as `base_pos_pct * atr_ref_pct`
+    so a median-volatility stock (`atr_pct == atr_ref_pct`) receives `base_pos_pct`,
+    lower-volatility stocks scale up smoothly (up to `atr_max_position_pct`), and
+    higher-volatility stocks scale down (floored at `atr_min_position_pct`).
+    """
+    lo = max(0.0, float(atr_min_position_pct))
+    hi = max(lo, float(atr_max_position_pct))
+    if atr_pct is None or not math.isfinite(float(atr_pct)) or float(atr_pct) <= 1e-7:
+        return float(min(max(base_pos_pct, lo), hi))
+    risk_budget = (
+        float(atr_target_risk_pct)
+        if atr_target_risk_pct is not None and float(atr_target_risk_pct) > 0.0
+        else float(base_pos_pct) * max(float(atr_ref_pct), 1e-6)
+    )
+    raw = risk_budget / float(atr_pct)
+    return float(min(max(raw, lo), hi))
+
+
+def _build_causal_atr_pct_map(
+    bars_by_code: Dict[str, Sequence[Bar]],
+    *,
+    atr_period: int = 14,
+) -> Dict[str, Dict[str, Tuple[Optional[float], Optional[float]]]]:
+    """Compute strictly causal rolling ATR% per `(code, bar.time)`.
+
+    Returns `{code: {bar.time: (atr_pct_at_close, atr_pct_prior_bar)}}`:
+    - `atr_pct_prior_bar` uses ONLY bars strictly earlier than `bar.time` (zero look-ahead for `next_open`).
+    - `atr_pct_at_close` uses bars up to and including `bar.time` (for `same_close`).
+    """
+    period = max(2, int(atr_period))
+    result: Dict[str, Dict[str, Tuple[Optional[float], Optional[float]]]] = {}
+    for code, bars in bars_by_code.items():
+        if not bars:
+            continue
+        code_map: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        tr_win: deque[float] = deque()
+        tr_sum = 0.0
+        prev_close: Optional[float] = None
+        prev_atr_pct: Optional[float] = None
+        for bar in bars:
+            ref_prev = prev_close if (prev_close is not None and prev_close > 0) else bar.open
+            tr = max(
+                float(bar.high) - float(bar.low),
+                abs(float(bar.high) - float(ref_prev)),
+                abs(float(bar.low) - float(ref_prev)),
+            )
+            tr_win.append(tr)
+            tr_sum += tr
+            if len(tr_win) > period:
+                tr_sum -= tr_win.popleft()
+
+            cur_atr_pct: Optional[float] = None
+            if len(tr_win) >= 2 and bar.close > 0:
+                cur_atr_pct = (tr_sum / float(len(tr_win))) / float(bar.close)
+
+            code_map[bar.time] = (cur_atr_pct, prev_atr_pct)
+            prev_close = float(bar.close)
+            prev_atr_pct = cur_atr_pct
+        result[code] = code_map
+    return result
+
+
+def load_industry_map_from_db(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, str]:
+    """Load `{code: industry}` mapping from `stock_info` in SQLite."""
+    if not Path(db_path).exists():
+        return {}
+    try:
+        with sqlite3.connect(db_path) as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_info'"
+            ).fetchone()
+            if not has_tbl:
+                return {}
+            rows = conn.execute("SELECT code, industry FROM stock_info").fetchall()
+        return {
+            str(r[0]).strip(): str(r[1] or "").strip()
+            for r in rows
+            if r[0] is not None and str(r[1] or "").strip()
+        }
+    except sqlite3.Error:
+        return {}
 
 
 def _build_causal_liquidity_filter(
@@ -508,11 +618,14 @@ def run_portfolio_backtest(
     *,
     benchmark_bars: Optional[Sequence[Bar]] = None,
     db_path: Path = DEFAULT_DB_PATH,
+    industry_by_code: Optional[Dict[str, str]] = None,
 ) -> BacktestResult:
     """Execute a chronological, T+1-compliant portfolio simulation over 30M bars."""
     cfg = config or BacktestConfig()
     if cfg.exec_mode not in {"next_open", "same_close"}:
         raise ValueError(f"不支持的 exec_mode: {cfg.exec_mode}")
+    if cfg.position_sizing_mode not in {"equal", "atr_inverse"}:
+        raise ValueError(f"不支持的 position_sizing_mode: {cfg.position_sizing_mode}")
     if cfg.max_positions <= 0:
         raise ValueError("max_positions 必须大于 0")
     if cfg.initial_capital <= 0:
@@ -559,6 +672,16 @@ def run_portfolio_backtest(
         lookback_days=cfg.liquidity_lookback_days,
         top_n=cfg.liquidity_top_n,
         min_avg_daily_amount_yuan=cfg.min_avg_daily_amount_yuan,
+    )
+    resolved_industry_map: Dict[str, str] = (
+        {str(k).strip(): str(v or "").strip() for k, v in industry_by_code.items()}
+        if industry_by_code is not None
+        else load_industry_map_from_db(db_path)
+    )
+    atr_pct_map = (
+        _build_causal_atr_pct_map(bars_by_code, atr_period=cfg.atr_period)
+        if cfg.position_sizing_mode == "atr_inverse"
+        else {}
     )
 
     raw_buy_total = 0
@@ -620,11 +743,14 @@ def run_portfolio_backtest(
 
     blocked_by_slots = 0
     blocked_by_duplicate = 0
+    blocked_by_industry = 0
     blocked_by_limit_up = 0
     blocked_by_suspended = 0
     blocked_by_liquidity = 0
     blocked_by_regime = 0
     blocked_by_lot_cash = 0
+    max_single_industry_positions = 0
+    max_single_industry_weight = 0.0
     t1_delayed_exits = 0
     limit_down_delayed_exits = 0
     total_fees_paid = 0.0
@@ -637,8 +763,9 @@ def run_portfolio_backtest(
 
     def _attempt_open(cand: SignalCandidate, bar: Bar, exec_time: str, exec_date: str, is_open_exec: bool) -> None:
         nonlocal cash, total_fees_paid, total_buy_notional
-        nonlocal blocked_by_slots, blocked_by_duplicate, blocked_by_limit_up
+        nonlocal blocked_by_slots, blocked_by_duplicate, blocked_by_industry, blocked_by_limit_up
         nonlocal blocked_by_suspended, blocked_by_liquidity, blocked_by_lot_cash
+        nonlocal max_single_industry_positions
 
         if len(positions) >= cfg.max_positions:
             blocked_by_slots += 1
@@ -646,6 +773,16 @@ def run_portfolio_backtest(
         if not cfg.allow_pyramid and any(p.code == cand.code for p in positions):
             blocked_by_duplicate += 1
             return
+        cand_ind = resolved_industry_map.get(cand.code, "")
+        if (
+            cfg.max_positions_per_industry is not None
+            and int(cfg.max_positions_per_industry) > 0
+            and cand_ind
+        ):
+            same_ind_cnt = sum(1 for p in positions if p.industry == cand_ind)
+            if same_ind_cnt >= int(cfg.max_positions_per_industry):
+                blocked_by_industry += 1
+                return
         if bar is None or bar.close <= 0 or bar.open <= 0:
             blocked_by_suspended += 1
             return
@@ -661,7 +798,41 @@ def run_portfolio_backtest(
 
         held_mv = sum(p.shares * last_price.get(p.code, p.entry_price) for p in positions)
         cur_equity = cash + held_mv
-        target_budget = min(cash, cur_equity * pos_pct)
+
+        entry_atr_pct: Optional[float] = None
+        if cfg.position_sizing_mode == "atr_inverse":
+            atr_pair = atr_pct_map.get(cand.code, {}).get(exec_time)
+            if atr_pair is not None:
+                # Strictly prior bar ATR% for next_open (zero same-bar leakage); current bar for same_close
+                entry_atr_pct = atr_pair[1] if is_open_exec else atr_pair[0]
+            eff_pos_pct = compute_atr_position_weight(
+                entry_atr_pct,
+                base_pos_pct=pos_pct,
+                atr_target_risk_pct=cfg.atr_target_risk_pct,
+                atr_ref_pct=cfg.atr_ref_pct,
+                atr_min_position_pct=cfg.atr_min_position_pct,
+                atr_max_position_pct=cfg.atr_max_position_pct,
+            )
+        else:
+            eff_pos_pct = pos_pct
+
+        target_budget = min(cash, cur_equity * eff_pos_pct)
+        if (
+            cfg.max_industry_weight is not None
+            and float(cfg.max_industry_weight) > 0.0
+            and cand_ind
+        ):
+            ind_mv = sum(
+                p.shares * last_price.get(p.code, p.entry_price)
+                for p in positions
+                if p.industry == cand_ind
+            )
+            rem_ind_budget = max(0.0, cur_equity * float(cfg.max_industry_weight) - ind_mv)
+            if rem_ind_budget < fill_price * max(1, cfg.lot_size):
+                blocked_by_industry += 1
+                return
+            target_budget = min(target_budget, rem_ind_budget)
+
         if cfg.max_bar_participation_pct > 0:
             bar_yuan = _bar_notional_yuan(bar)
             if bar_yuan > 0:
@@ -698,6 +869,7 @@ def run_portfolio_backtest(
         total_fees_paid += fee
         total_buy_notional += gross_cost
         last_price[cand.code] = float(bar.close)
+        actual_weight = (gross_cost / cur_equity) if cur_equity > 0 else eff_pos_pct
         positions.append(
             _Position(
                 code=cand.code,
@@ -714,8 +886,15 @@ def run_portfolio_backtest(
                 composite_score=cand.composite_score,
                 high_watermark=float(bar.high if is_open_exec else bar.close),
                 bars_held=0,
+                industry=cand_ind,
+                entry_atr_pct=entry_atr_pct,
+                target_weight=actual_weight,
             )
         )
+        if cand_ind:
+            ind_cnt_now = sum(1 for p in positions if p.industry == cand_ind)
+            if ind_cnt_now > max_single_industry_positions:
+                max_single_industry_positions = ind_cnt_now
 
     def _close_position(pos: _Position, raw_exit_price: float, exit_time: str, reason: str) -> None:
         nonlocal cash, total_fees_paid, total_sell_notional
@@ -753,6 +932,9 @@ def run_portfolio_backtest(
                 quality_prob=pos.quality_prob,
                 composite_score=pos.composite_score,
                 exit_reason=reason,
+                industry=pos.industry,
+                entry_atr_pct=pos.entry_atr_pct,
+                position_weight=pos.target_weight,
             )
         )
 
@@ -885,12 +1067,20 @@ def run_portfolio_backtest(
         is_day_end = (idx_t == n_bars - 1) or (_norm_date(timeline[idx_t + 1]) != cur_date)
         if is_day_end:
             mv = 0.0
+            ind_mv_day: Dict[str, float] = {}
             for pos in positions:
                 bar = bar_map_by_code.get(pos.code, {}).get(ts)
                 px = float(bar.close) if (bar is not None and bar.close > 0) else last_price.get(pos.code, pos.entry_price)
                 last_price[pos.code] = px
-                mv += pos.shares * px
+                pos_mv = pos.shares * px
+                mv += pos_mv
+                if pos.industry:
+                    ind_mv_day[pos.industry] = ind_mv_day.get(pos.industry, 0.0) + pos_mv
             equity = cash + mv
+            if equity > 0 and ind_mv_day:
+                day_peak_ind_w = max(ind_mv_day.values()) / equity
+                if day_peak_ind_w > max_single_industry_weight:
+                    max_single_industry_weight = day_peak_ind_w
             peak_equity = max(peak_equity, equity)
             dd = (equity - peak_equity) / peak_equity if peak_equity > 0 else 0.0
             daily_ret = (equity - prev_day_equity) / prev_day_equity if prev_day_equity > 0 else 0.0
@@ -923,6 +1113,7 @@ def run_portfolio_backtest(
         qualified_buy_total=qualified_buy_total,
         blocked_by_slots=blocked_by_slots,
         blocked_by_duplicate=blocked_by_duplicate,
+        blocked_by_industry=blocked_by_industry,
         blocked_by_limit_up=blocked_by_limit_up,
         blocked_by_suspended=blocked_by_suspended,
         blocked_by_liquidity=blocked_by_liquidity,
@@ -930,6 +1121,8 @@ def run_portfolio_backtest(
         blocked_by_percentile=blocked_by_percentile,
         blocked_by_regime=blocked_by_regime,
         blocked_by_lot_cash=blocked_by_lot_cash,
+        max_single_industry_positions=max_single_industry_positions,
+        max_single_industry_weight=max_single_industry_weight,
         t1_delayed_exits=t1_delayed_exits,
         limit_down_delayed_exits=limit_down_delayed_exits,
         total_fees_paid=total_fees_paid,
@@ -966,6 +1159,7 @@ def _compute_portfolio_metrics(
     qualified_buy_total: int,
     blocked_by_slots: int,
     blocked_by_duplicate: int,
+    blocked_by_industry: int = 0,
     blocked_by_limit_up: int,
     blocked_by_suspended: int,
     blocked_by_liquidity: int,
@@ -973,6 +1167,8 @@ def _compute_portfolio_metrics(
     blocked_by_percentile: int = 0,
     blocked_by_regime: int = 0,
     blocked_by_lot_cash: int,
+    max_single_industry_positions: int = 0,
+    max_single_industry_weight: float = 0.0,
     t1_delayed_exits: int,
     limit_down_delayed_exits: int,
     total_fees_paid: float,
@@ -1075,6 +1271,7 @@ def _compute_portfolio_metrics(
         "qualified_buy_signals": qualified_buy_total,
         "blocked_by_slots": blocked_by_slots,
         "blocked_by_duplicate": blocked_by_duplicate,
+        "blocked_by_industry": blocked_by_industry,
         "blocked_by_limit_up": blocked_by_limit_up,
         "blocked_by_suspended": blocked_by_suspended,
         "blocked_by_liquidity": blocked_by_liquidity,
@@ -1082,6 +1279,9 @@ def _compute_portfolio_metrics(
         "blocked_by_percentile": blocked_by_percentile,
         "blocked_by_regime": blocked_by_regime,
         "blocked_by_lot_cash": blocked_by_lot_cash,
+        "max_single_industry_positions": int(max_single_industry_positions),
+        "max_single_industry_weight": round(float(max_single_industry_weight), 4),
+        "position_sizing_mode": cfg.position_sizing_mode,
         "t1_delayed_exits": t1_delayed_exits,
         "limit_down_delayed_exits": limit_down_delayed_exits,
         "exit_reason_counts": exit_reason_counts,
@@ -1221,7 +1421,7 @@ def load_oos_candidates_from_models(
                             available_parts.append((cdf, float(comp_weight)))
                     if len(available_parts) > 1:
                         total_w = sum(w for _, w in available_parts)
-                        base_df = q_df[[*_ALIGN_KEY_COLS, "open_time", "entry_price"]].copy()
+                        base_df = q_df[[*_ALIGN_KEY_COLS, "open_time", "entry_price"]].reset_index(drop=True)
                         acc_df = base_df.copy()
                         acc_df["_w_sum"] = 0.0
                         acc_df["_score_acc"] = 0.0
@@ -1232,9 +1432,9 @@ def load_oos_candidates_from_models(
                                 comp_df[[*_ALIGN_KEY_COLS, "score"]],
                                 on=_ALIGN_KEY_COLS,
                                 how="left",
-                            )["score"]
-                            valid_mask = joined.notna()
-                            acc_df.loc[valid_mask, "_score_acc"] += w_norm * joined[valid_mask].astype(float)
+                            )["score"].to_numpy(dtype=np.float64)
+                            valid_mask = ~np.isnan(joined)
+                            acc_df.loc[valid_mask, "_score_acc"] += w_norm * joined[valid_mask]
                             acc_df.loc[valid_mask, "_w_sum"] += w_norm
                         valid_rows = acc_df["_w_sum"] > 0.0
                         q_df = acc_df[valid_rows].copy()
@@ -1492,6 +1692,54 @@ def build_default_strategy_suite(
             percentile_lookback_days=20,
             liquidity_top_n=300,
             liquidity_lookback_days=20,
+            take_profit=0.12,
+            stop_loss=0.04,
+            trailing_stop=0.03,
+            trailing_activate=0.03,
+            horizon_bars=40,
+            enforce_t1=True,
+            rank_by="quality",
+            regime_mode="csi300_ma",
+            regime_ma_bars=40,
+            start_time=start_time,
+            end_time=end_time,
+        ),
+        "13_top300_first_ind2_atr12": BacktestConfig(
+            initial_capital=initial_capital,
+            exec_mode=exec_mode,
+            max_positions=10,
+            allowed_groups=("first",),
+            quality_top_pct=0.05,
+            percentile_lookback_days=20,
+            liquidity_top_n=300,
+            liquidity_lookback_days=20,
+            max_positions_per_industry=2,
+            max_industry_weight=0.20,
+            position_sizing_mode="atr_inverse",
+            atr_period=14,
+            atr_ref_pct=0.018,
+            atr_min_position_pct=0.04,
+            atr_max_position_pct=0.12,
+            take_profit=0.12,
+            stop_loss=0.04,
+            trailing_stop=0.03,
+            trailing_activate=0.03,
+            horizon_bars=40,
+            enforce_t1=True,
+            rank_by="quality",
+            start_time=start_time,
+            end_time=end_time,
+        ),
+        "14_top300_first_ind3_ma40": BacktestConfig(
+            initial_capital=initial_capital,
+            exec_mode=exec_mode,
+            max_positions=10,
+            allowed_groups=("first",),
+            quality_top_pct=0.05,
+            percentile_lookback_days=20,
+            liquidity_top_n=300,
+            liquidity_lookback_days=20,
+            max_positions_per_industry=3,
             take_profit=0.12,
             stop_loss=0.04,
             trailing_stop=0.03,

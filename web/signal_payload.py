@@ -788,6 +788,94 @@ def _sort_signals(signals: List[Dict[str, Any]], sort_by: str) -> List[Dict[str,
     )
 
 
+def _attach_atr_position_sizing(
+    conn: sqlite3.Connection,
+    signals: List[Dict[str, Any]],
+    *,
+    atr_period: int = 14,
+    base_pos_pct: float = 0.10,
+    atr_ref_pct: float = 0.018,
+    atr_min_position_pct: float = 0.03,
+    atr_max_position_pct: float = 0.15,
+) -> None:
+    """Attach causal latest 30M ATR14% and inverse-volatility suggested weight to filtered signals."""
+    if not signals:
+        return
+    from Debug.bsp_portfolio_backtest import compute_atr_position_weight
+
+    codes = sorted({str(s.get("code") or "").strip() for s in signals if s.get("code")})
+    atr_by_code: Dict[str, Optional[float]] = {}
+    if _table_exists(conn, "kline_data") and codes:
+        fetch_bars = max(atr_period + 2, 16)
+        for code in codes:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT open, high, low, close
+                    FROM kline_data
+                    WHERE code = ? AND kl_type = '30M'
+                    ORDER BY timestamp DESC
+                    LIMIT ?
+                    """,
+                    (code, fetch_bars),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            if len(rows) < 2:
+                atr_by_code[code] = None
+                continue
+            chron = list(reversed(rows))
+            trs: List[float] = []
+            prev_c = float(chron[0]["open"])
+            for r in chron:
+                h = float(r["high"])
+                l = float(r["low"])
+                c = float(r["close"])
+                trs.append(max(h - l, abs(h - prev_c), abs(l - prev_c)))
+                prev_c = c
+            tail = trs[-atr_period:]
+            last_close = float(chron[-1]["close"])
+            if tail and last_close > 0:
+                atr_by_code[code] = (sum(tail) / float(len(tail))) / last_close
+            else:
+                atr_by_code[code] = None
+
+    for signal in signals:
+        code = str(signal.get("code") or "").strip()
+        atr_pct = _optional_float(signal.get("entry_atr_14_pct"))
+        if atr_pct is None or atr_pct <= 0:
+            atr_pct = atr_by_code.get(code)
+        weight = compute_atr_position_weight(
+            atr_pct,
+            base_pos_pct=base_pos_pct,
+            atr_ref_pct=atr_ref_pct,
+            atr_min_position_pct=atr_min_position_pct,
+            atr_max_position_pct=atr_max_position_pct,
+        )
+        signal["atr_14_pct"] = round(float(atr_pct), 5) if atr_pct is not None else None
+        signal["suggested_weight_pct"] = round(float(weight), 4)
+
+
+def _apply_industry_cap(signals: List[Dict[str, Any]], max_per_industry: int) -> Tuple[List[Dict[str, Any]], int]:
+    """Keep at most `max_per_industry` highest-ranked signals per non-empty industry."""
+    cap = int(max_per_industry or 0)
+    if cap <= 0:
+        return list(signals), 0
+    kept: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    trimmed = 0
+    for signal in signals:
+        ind = str(signal.get("industry") or "").strip()
+        if ind:
+            cur = counts.get(ind, 0)
+            if cur >= cap:
+                trimmed += 1
+                continue
+            counts[ind] = cur + 1
+        kept.append(signal)
+    return kept, trimmed
+
+
 def build_signal_dashboard(
     *,
     run_id: Optional[int] = None,
@@ -795,6 +883,7 @@ def build_signal_dashboard(
     min_quality: float = 0.0,
     liquidity_pool: str = "all",
     quality_top_pct: float = 0.0,
+    max_per_industry: int = 0,
     sort_by: str = "probability",
     score_min: Optional[float] = None,
     score_max: Optional[float] = None,
@@ -848,7 +937,12 @@ def build_signal_dashboard(
         start_date=start_date,
         end_date=end_date,
     )
-    filtered = _sort_signals(filtered, sort_by)[:max(1, min(limit, 1000))]
+    filtered = _sort_signals(filtered, sort_by)
+    clean_max_ind = max(0, int(max_per_industry or 0))
+    filtered, trimmed_by_industry = _apply_industry_cap(filtered, clean_max_ind)
+    filtered = filtered[:max(1, min(limit, 1000))]
+    with _connect(db_path) as conn:
+        _attach_atr_position_sizing(conn, filtered)
     active_group = str(selected_run.get("target_group") or "")
     effective_side_cutoff = (
         quality_cutoffs.get((active_group, side))
@@ -861,6 +955,8 @@ def build_signal_dashboard(
     summary_payload["avg_composite"] = _avg_optional(all_signals, "composite_score")
     summary_payload["liquidity_universe_size"] = liquidity_universe_size
     summary_payload["quality_top_pct_cutoff"] = round(effective_side_cutoff, 4) if effective_side_cutoff is not None else None
+    summary_payload["max_per_industry"] = clean_max_ind
+    summary_payload["trimmed_by_industry"] = trimmed_by_industry
     try:
         from Common.ModelUniverse import EQUITY_UNIVERSE, resolve_quality_blend_specs
 
@@ -899,6 +995,7 @@ def build_signal_dashboard(
             "liquidity_pool": clean_pool,
             "quality_top_pct": clean_top_pct,
             "quality_top_pct_cutoff": round(effective_side_cutoff, 4) if effective_side_cutoff is not None else None,
+            "max_per_industry": clean_max_ind,
             "sort_by": sort_by,
             "score_metric": score_metric,
             "score_min": score_min,

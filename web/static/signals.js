@@ -321,6 +321,15 @@ function renderQualityCell(signal) {
   return `${base}<span class="${pillClass}" title="同批截面分位 Top ${pctNum}%">T${pctNum}%</span>`;
 }
 
+function renderAtrWeightCell(signal) {
+  const wt = signal.suggested_weight_pct;
+  const atr = signal.atr_14_pct;
+  if (wt == null && atr == null) return '-';
+  const wtText = wt != null ? `<strong>${formatPct(wt)}</strong>` : '-';
+  const atrText = atr != null ? `<span class="liq-sub">ATR ${formatPct(atr)}</span>` : '';
+  return `<span title="因果30M ATR14倒数加权建议单票仓位（基准10%，范围3%~15%）">${wtText}${atrText}</span>`;
+}
+
 function renderSignals(signals) {
   const sortBy = (dashboardData && dashboardData.filters && dashboardData.filters.sort_by) || 'probability';
   signalCountElement.textContent = `${signals.length} 条`;
@@ -339,6 +348,7 @@ function renderSignals(signals) {
       <td class="quality-prob">${renderQualityCell(signal)}</td>
       <td class="composite-score">${formatPct(signal.composite_score)}</td>
       <td>${renderLiquidityCell(signal)}</td>
+      <td>${renderAtrWeightCell(signal)}</td>
       <td class="attr-cell">${renderAttributions(signal, sortBy)}</td>
       <td>${formatNumber(signal.price, 2)}</td>
       <td>${signal.bi_idx}</td>
@@ -370,6 +380,7 @@ function paramsFromForm() {
   params.set('min_quality', filtersElement.min_quality.value !== '' ? filtersElement.min_quality.value : '0');
   if (filtersElement.liquidity_pool) params.set('liquidity_pool', filtersElement.liquidity_pool.value || 'all');
   if (filtersElement.quality_top_pct) params.set('quality_top_pct', filtersElement.quality_top_pct.value || '0');
+  if (filtersElement.max_per_industry) params.set('max_per_industry', filtersElement.max_per_industry.value || '0');
   params.set('sort_by', filtersElement.sort_by.value || 'probability');
   if (filtersElement.score_min.value) params.set('score_min', filtersElement.score_min.value);
   if (filtersElement.score_max.value) params.set('score_max', filtersElement.score_max.value);
@@ -488,6 +499,12 @@ if (filtersElement.quality_top_pct) {
   });
 }
 
+if (filtersElement.max_per_industry) {
+  filtersElement.max_per_industry.addEventListener('change', () => {
+    void applyFiltersAndReload();
+  });
+}
+
 filtersElement.sort_by.addEventListener('change', () => {
   filtersElement.score_min.value = '';
   filtersElement.score_max.value = '';
@@ -511,6 +528,7 @@ if (presetTop300FirstTop5Button) {
     filtersElement.min_quality.value = '0.00';
     if (filtersElement.liquidity_pool) filtersElement.liquidity_pool.value = 'top300';
     if (filtersElement.quality_top_pct) filtersElement.quality_top_pct.value = '0.05';
+    if (filtersElement.max_per_industry) filtersElement.max_per_industry.value = '2';
     filtersElement.sort_by.value = 'quality';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';

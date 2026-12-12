@@ -130,6 +130,14 @@
           <option value="0.20">Top 20%</option>
         </select>
       </label>
+      <label>行业上限
+        <select name="max_per_industry" title="按当前排序限制同行业最多展示/入选只数，避免板块过度集中">
+          <option value="0">不限</option>
+          <option value="1">每行业1只</option>
+          <option value="2">每行业2只</option>
+          <option value="3">每行业3只</option>
+        </select>
+      </label>
       <label>排序
         <select name="sort_by">
           <option value="probability">稳定概率</option>
@@ -187,6 +195,7 @@
               <th>盈利质量</th>
               <th>综合分</th>
               <th>流动性(20D)</th>
+              <th>建议仓位(ATR)</th>
               <th>核心归因</th>
               <th>价格</th>
               <th>笔</th>
@@ -202,6 +211,6 @@
       </div>
     </section>
   </main>
-  <script src="/static/signals.js?v=20261212-04"></script>
+  <script src="/static/signals.js?v=20261212-05"></script>
 </body>
 </html>

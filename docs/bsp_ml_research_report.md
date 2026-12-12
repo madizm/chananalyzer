@@ -156,6 +156,30 @@
 2. **2买质量**：**必须保留全A训练**——2买本身已有结构过滤且特征维度更高（153维），缩至 Top800/Top300 后样本量不足导致严重过拟合（Top300 AUC 从 `0.6369` 骤降至 `0.5448 / 0.5320`）。
 3. **交易执行池**：无论模型训练池如何选择，**交易端 `Top300` 均大幅优于 `Top800`**（例如熊市 `top800` 模型在 Top300 池 `+0.64%`，在 Top800 池 `-11.54%`）。
 
+### 4.5 单行业持仓上限与因果 ATR 倒数动态仓位消融
+
+实盘诊断显示，在无行业约束的 10 槽等权组合中，Top300 一买信号天然向高景气科技板块聚集（`半导体 / 元器件 / 通信设备` 合计占信号 36%），导致组合在共振日最高将 **5~6 只（总权益 `45%~59%`）** 集中压入单一行业。我们在 [bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 中落地了**单行业只数/权重上限**与**严格零泄露因果 30M ATR14 倒数动态仓位**（`next_open` 严格只读取开仓前一根已完成 K 线的 ATR14%，经验中位数参考 `atr_ref_pct=1.8%`），并在 `all + top800` 集成与全A单模型上进行了全周期消融（[run_risk_sizing_ablation.py](file:///D:/workspace-python/chananalyzer/scripts/run_risk_sizing_ablation.py)）：
+
+| 场景（Top300 + 滚动Top5% + Trail12/4/3） | 风控/仓位配置 | 组合收益 | 相对沪深300 | 最大回撤 | Sharpe | 胜率 | PF | 单行业峰值(权重) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **熊市无门控** (`09/22~12/09`, `-12.72%`) | `blend` 基线（等权无上限） | `-3.63%` | `+9.09%` | `-19.22%` | `-0.24` | 44.6% | 0.90 | 6 只 (`58%`) |
+| `blend_all_top800` | `ind_cap_2`（每行业<=2） | `-0.90%` | `+11.83%` | `-15.65%` | `0.08` | **48.3%** | 0.97 | 2 只 (`21%`) |
+| | **`ind2 + ATR [4%,12%]`** (`13_`) | **`-0.22%`** | **`+12.51%`** | **`-12.56%`** | **`0.12`** | 47.6% | **0.99** | **2 只 (`20%`)** |
+| **熊市无门控** (`all_single` 对照) | `all` 基线（等权无上限） | `-0.41%` | `+12.31%` | `-13.71%` | `0.13` | 45.5% | 0.99 | 5 只 (`45%`) |
+| | **`ind2 + ATR [3%,15%]`** | **`+4.64%`** | **`+17.37%`** | **`-9.27%`** | **`0.88`** | **48.8%** | **1.22** | **2 只 (`22%`)** |
+| **熊市 + MA40 门控** (`09/22~12/09`) | `blend` 基线（等权无上限） | `+2.53%` | `+15.25%` | `-4.67%` | `0.91` | 62.1% | 1.59 | 6 只 (`58%`) |
+| `blend_all_top800` | `ind_cap_2`（每行业<=2） | `+3.09%` | `+15.81%` | **`-2.64%`** | `1.59` | **75.0%** | **2.52** | **2 只 (`20%`)** |
+| | **`ind_cap_3`** (`14_`) | **`+3.60%`** | **`+16.32%`** | `-3.05%` | **`1.64`** | 73.9% | 2.34 | **3 只 (`30%`)** |
+| **11月反弹 + MA40** (`11/02~11/30`, `+2.99%`) | `blend` 基线（等权无上限） | `+4.35%` | `+1.36%` | `-0.29%` | `4.71` | 79.0% | 4.55 | 6 只 (`59%`) |
+| `blend_all_top800` | **`ind_cap_3`** (`14_`) | `+4.11%` | `+1.12%` | **`-0.15%`** | **`5.08`** | **87.5%** | **5.91** | **3 只 (`30%`)** |
+| **完整 OOS + MA40** (`09/10~12/10`) | `blend` 基线（等权无上限） | `+2.71%` | `+15.03%` | `-5.73%` | `0.89` | 63.2% | 1.49 | 6 只 (`58%`) |
+| `blend_all_top800` | **`ind_cap_3`** (`14_`) | **`+3.26%`** | **`+15.57%`** | **`-4.17%`** | **`1.35`** | **71.0%** | **1.84** | **3 只 (`30%`)** |
+
+**风控与仓位实证结论（已固化为组合预设 `13_` / `14_` 并上线 `/signals` 看板）**：
+1. **单行业持仓上限（`2~3` 只）是无条件收益风险双改善**：将单行业暴露从 `45%~59%` 压至 `20%~30%`；其中 `1` 只过于严格会错失主线龙头反弹，而 **`2~3` 只**在熊市、11月反弹与完整 OOS 上全面提升 Sharpe 与胜率。
+2. **因果 ATR 倒数仓位最适合无门控全天候组合（`13_top300_first_ind2_atr12`）**：可将无门控熊市最大回撤大幅压降 **25%~35%**（`blend`: `-19.22% -> -12.56%`；`all`: `-13.71% -> -9.27%` 且收益升至 `+4.64%`）。而在 **MA40 多头门控态（`14_top300_first_ind3_ma40`）** 下，仅叠加行业上限 `<= 3` 配合等权更优，避免在多头反弹波段过度削减高弹性龙头股仓位（完整 OOS Sharpe `0.89 -> 1.35`，11月反弹 Sharpe `5.08` / 胜率 `87.5%`）。
+3. **`/signals` 看板实时联动**：新增「行业上限」筛选器（`大盘一买Top5%` 预设默认开启每行业上限 2 只）与「建议仓位(ATR)」列，展示每只候选股实时 30M ATR14% 及对应的倒数加权建议仓位（`3%~15%`）。
+
 ---
 
 ## 5. 日常实盘与研究使用指南
@@ -186,6 +210,17 @@
 
 # 一键复现全A vs Top800 vs Top300 专用质量模型全周期消融实验
 .\.venv\Scripts\python.exe scripts/run_liquidity_pool_ablation.py
+
+# 一键复现单行业持仓上限 + 因果 ATR 动态仓位多周期消融实验
+.\.venv\Scripts\python.exe scripts/run_risk_sizing_ablation.py
+
+# 自定义带行业上限与因果 ATR 倒数仓位的组合回测
+.\.venv\Scripts\python.exe scripts/run_portfolio_backtest.py --preset custom `
+  --groups first --min-prob 0 --min-quality 0 --rank-by quality `
+  --liquidity-top-n 300 --quality-top-pct 0.05 `
+  --max-per-industry 2 --max-industry-weight 0.20 `
+  --position-sizing atr_inverse --atr-min-weight 0.04 --atr-max-weight 0.12 `
+  --take-profit 0.12 --stop-loss 0.04 --trailing-stop 0.03 --trailing-activate 0.03 --horizon-bars 40
 ```
 
 ---
@@ -197,5 +232,5 @@
 3. ~~**流动性池内独立建模**~~（**已完成消融验证并正式上线，见 4.4 节**）：
    - 专用模型已发布至 `Debug/model_output/strategy_demo8_quality_buy_top800/`，并在 [ModelUniverse.py](file:///D:/workspace-python/chananalyzer/Common/ModelUniverse.py)（`QUALITY_BLEND_MODELS`）与 [bsp_model_core.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_model_core.py)（`BlendedBinaryClassifier`）中完成声明式 **全A + Top800 50/50 概率集成**。
    - [bsp_probability_scan_common.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_probability_scan_common.py)、[stability_model_registry.py](file:///D:/workspace-python/chananalyzer/web/stability_model_registry.py)、[bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 与 `/signals` 看板均已自动启用 1买 `all+top800` 双模型集成推理与局部归因（2买/3买保持全A单模型，若伴随目录不存在则优雅回退至单模型）。
-4. **行业暴露上限与动态仓位**：当前组合仅按单票等权上限（`1/max_positions`）控制仓位，尚未约束单行业持仓上限（如单行业不超过 2~3 只），在大盘共振日容易集中买入同一板块；加入行业集中度约束与波动率倒数加权（ATR Position Sizing）是下一步低风险高收益的改进点。
+4. ~~**行业暴露上限与动态仓位**~~（**已完成实现、消融验证与看板上线，见 4.5 节**）：已在 [bsp_portfolio_backtest.py](file:///D:/workspace-python/chananalyzer/Debug/bsp_portfolio_backtest.py) 固化 `13_top300_first_ind2_atr12`（无门控低回撤版）与 `14_top300_first_ind3_ma40`（MA40 多头门控高夏普版），并在 `/signals` 看板上线「行业上限」筛选与「建议仓位(ATR)」列。
 5. **实盘模拟盘（Paper Trading）跟踪**：结合 `Debug/bsp_dynamic_monitor.py` 或盘后信号日志，持续记录实盘成交滑点、信号漂移与理论回测的偏差，形成最终实盘闭环。

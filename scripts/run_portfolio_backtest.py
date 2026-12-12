@@ -58,6 +58,9 @@ def _write_trades_csv(path: Path, trades) -> None:
         "quality_prob",
         "composite_score",
         "exit_reason",
+        "industry",
+        "entry_atr_pct",
+        "position_weight",
     ]
     with path.open("w", newline="", encoding="utf-8") as fid:
         writer = csv.DictWriter(fid, fieldnames=fieldnames)
@@ -145,6 +148,14 @@ def parse_args():
     parser.add_argument("--liquidity-top-n", type=int, default=None, help="因果T-1日均成交额流动性池上限，如 300 或 800。")
     parser.add_argument("--liquidity-lookback-days", type=int, default=20)
     parser.add_argument("--min-daily-amount-yi", type=float, default=0.0, help="因果T-1日均成交额下限（亿元）。")
+    parser.add_argument("--max-per-industry", type=int, default=None, help="单行业最大同时持仓只数（如 2 表示同行业最多持2只）。")
+    parser.add_argument("--max-industry-weight", type=float, default=None, help="单行业最大资金占比上限（如 0.25 表示单行业不超过25%%）。")
+    parser.add_argument("--position-sizing", choices=["equal", "atr_inverse"], default="equal", help="仓位分配模式：equal(等权) / atr_inverse(因果ATR倒数加权)。")
+    parser.add_argument("--atr-period", type=int, default=14, help="因果30M ATR计算周期，默认14。")
+    parser.add_argument("--atr-target-risk", type=float, default=None, help="单笔1-ATR风险预算（占总资产比例，如 0.0018）；不传则按 base_pos_pct * atr_ref_pct 自动换算。")
+    parser.add_argument("--atr-ref-pct", type=float, default=0.018, help="ATR参考中位数（默认 0.018 ≈ Top300 30M ATR14 中位数）。")
+    parser.add_argument("--atr-min-weight", type=float, default=0.03, help="ATR动态仓位单票下限（默认 0.03）。")
+    parser.add_argument("--atr-max-weight", type=float, default=0.15, help="ATR动态仓位单票上限（默认 0.15）。")
     parser.add_argument("--enable-sell-exit", action="store_true")
     parser.add_argument("--regime-mode", choices=["none", "csi300_ma", "avoid_overheated", "ice_contrarian"], default="none")
     parser.add_argument("--max-bar-participation-pct", type=float, default=0.05)
@@ -206,6 +217,14 @@ def main():
                 liquidity_top_n=args.liquidity_top_n,
                 liquidity_lookback_days=args.liquidity_lookback_days,
                 min_avg_daily_amount_yuan=float(args.min_daily_amount_yi or 0.0) * 1e8,
+                max_positions_per_industry=args.max_per_industry,
+                max_industry_weight=args.max_industry_weight,
+                position_sizing_mode=args.position_sizing,
+                atr_period=args.atr_period,
+                atr_target_risk_pct=args.atr_target_risk,
+                atr_ref_pct=args.atr_ref_pct,
+                atr_min_position_pct=args.atr_min_weight,
+                atr_max_position_pct=args.atr_max_weight,
                 enable_sell_bsp_exit=args.enable_sell_exit,
                 regime_mode=args.regime_mode,
                 benchmark_code=args.benchmark_code,
