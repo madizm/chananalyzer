@@ -19,7 +19,9 @@
 """
 import os
 import sqlite3
+import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Iterable
 
 from Common.CEnum import AUTYPE, DATA_FIELD, KL_TYPE
@@ -29,9 +31,47 @@ from KLine.KLine_Unit import CKLine_Unit
 
 from .CommonStockAPI import CCommonStockApi
 
+_THREAD_LOCAL = threading.local()
+
+
+def _get_readonly_connection(db_path: str) -> sqlite3.Connection:
+    resolved = os.path.abspath(db_path)
+    cache = getattr(_THREAD_LOCAL, "conns", None)
+    if cache is None:
+        cache = {}
+        _THREAD_LOCAL.conns = cache
+    conn = cache.get(resolved)
+    if conn is not None:
+        return conn
+    try:
+        uri_path = Path(resolved).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri_path, uri=True)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(resolved)
+    conn.execute("PRAGMA cache_size = -16384")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    cache[resolved] = conn
+    return conn
+
+
+def close_thread_connections() -> None:
+    cache = getattr(_THREAD_LOCAL, "conns", None)
+    if not cache:
+        return
+    for conn in list(cache.values()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    cache.clear()
+
 
 def _get_db_path() -> str:
     """获取数据库文件路径"""
+    env_path = os.environ.get("CHAN_CACHE_DB_PATH")
+    if env_path and os.path.exists(env_path):
+        return env_path
+
     # 默认使用项目根目录下的 chan.db
     current_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(current_dir)
@@ -65,17 +105,40 @@ def _create_item_dict(row: tuple, autype: AUTYPE) -> dict:
     # 字段顺序: code, kl_type, date, timestamp, open, high, low, close, volume, amount, turnover_rate, created_at, updated_at
     date_str = row[3]  # timestamp 字段
 
-    # 解析时间戳 "2024-01-02 00:00:00.000000"
-    try:
-        dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S.%f")
-    except ValueError:
-        dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
+    # 快速解析标准 ISO 时间戳 "2024-01-02 00:00:00.000000" / "2024-01-02 00:00:00"
+    if (
+        isinstance(date_str, str)
+        and len(date_str) >= 19
+        and date_str[4] == "-"
+        and date_str[7] == "-"
+        and date_str[13] == ":"
+        and date_str[16] == ":"
+    ):
+        year = int(date_str[0:4])
+        month = int(date_str[5:7])
+        day = int(date_str[8:10])
+        hour = int(date_str[11:13])
+        minute = int(date_str[14:16])
+        second = int(date_str[17:19])
+    else:
+        try:
+            dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S.%f")
+        except ValueError:
+            dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
+        year, month, day, hour, minute, second = (
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second,
+        )
 
     kl_type = row[1]
     if kl_type in ("1M", "5M", "15M", "30M", "60M"):
-        ctime = CTime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, auto=False)
+        ctime = CTime(year, month, day, hour, minute, second, auto=False)
     else:
-        ctime = CTime(dt.year, dt.month, dt.day, 0, 0)
+        ctime = CTime(year, month, day, 0, 0)
 
     item = {
         DATA_FIELD.FIELD_TIME: ctime,
@@ -211,35 +274,37 @@ class CCacheDBAPI(CCommonStockApi):
             CKLine_Unit: K线单元对象
         """
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
+            conn = _get_readonly_connection(self.db_path)
+            cursor = conn.cursor()
 
-                # 转换K线类型
-                kl_type_str = self._convert_kl_type()
+            # 转换K线类型
+            kl_type_str = self._convert_kl_type()
 
-                # 格式化日期
-                if self.begin_date:
-                    start_date = _format_query_date(self.begin_date, is_end=False)
-                else:
-                    start_date = "2000/01/01"
+            # 格式化日期
+            if self.begin_date:
+                start_date = _format_query_date(self.begin_date, is_end=False)
+            else:
+                start_date = "2000/01/01"
 
-                if self.end_date:
-                    end_date = _format_query_date(self.end_date, is_end=True)
-                else:
-                    end_date = "2099/12/31"
+            if self.end_date:
+                end_date = _format_query_date(self.end_date, is_end=True)
+            else:
+                end_date = "2099/12/31"
 
-                # 查询数据库
-                query = """
-                    SELECT code, kl_type, date, timestamp, open, high, low, close, volume, amount, turnover_rate, created_at, updated_at
-                    FROM kline_data
-                    WHERE code = ? AND kl_type = ? AND date >= ? AND date <= ?
-                    ORDER BY date ASC
-                """
+            # 查询数据库
+            query = """
+                SELECT code, kl_type, date, timestamp, open, high, low, close, volume, amount, turnover_rate
+                FROM kline_data
+                WHERE code = ? AND kl_type = ? AND date >= ? AND date <= ?
+                ORDER BY date ASC
+            """
 
-                cursor.execute(query, (self.code, kl_type_str, start_date, end_date))
+            cursor.execute(query, (self.code, kl_type_str, start_date, end_date))
+            rows = cursor.fetchall()
+            cursor.close()
 
-                for row in cursor.fetchall():
-                    yield CKLine_Unit(_create_item_dict(row, self.autype))
+            for row in rows:
+                yield CKLine_Unit(_create_item_dict(row, self.autype))
 
         except Exception as e:
             print(f"[CacheDB] 获取 {self.code} 数据失败: {e}")

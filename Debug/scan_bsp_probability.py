@@ -2,27 +2,41 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Prevent OpenMP / BLAS thread oversubscription and joblib/loky wmic subprocess overhead
+# when running multi-process scans (must be set before importing numpy/sklearn).
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", "1")
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from Common.ModelUniverse import MODEL_DIRECTORIES
+from Debug.bsp_market_context import get_market_context_store
 from Debug.bsp_probability_scan_common import (
     DEFAULT_DB_PATH,
     BspProbabilityScanConfig,
     build_summary,
     collect_codes,
+    load_model_bundles,
+    load_optional_quality_bundles,
     parse_thresholds,
     resolve_workers,
     save_scan_to_db,
     scan_code,
+    scan_code_multi_configs,
     signal_sides_from_arg,
     write_csv,
 )
@@ -180,71 +194,98 @@ def make_summary_args(args, buy_model_dir: Path, sell_model_dir: Path):
     )
 
 
-def scan_config(
+_WORKER_STATE: Dict[str, object] = {}
+
+
+def _init_unified_worker(
+    config_specs: List[Tuple[BspProbabilityScanConfig, str, str, Optional[str], Optional[str]]],
+    begin_time: str,
+    end_time: Optional[str],
+    signal_sides: List[str],
+    min_prob: float,
+    recent_bars: int,
+    thresholds: List[float],
+    universe: str,
+    data_db_path: Optional[str],
+) -> None:
+    if data_db_path:
+        os.environ["CHAN_CACHE_DB_PATH"] = data_db_path
+    _WORKER_STATE.clear()
+    _WORKER_STATE.update(
+        {
+            "config_specs": config_specs,
+            "begin_time": begin_time,
+            "end_time": end_time,
+            "signal_sides": signal_sides,
+            "min_prob": min_prob,
+            "recent_bars": recent_bars,
+            "thresholds": thresholds,
+            "universe": universe,
+        }
+    )
+    # Preload models and market context once per worker process.
+    for config, buy_dir, sell_dir, q_buy_dir, q_sell_dir in config_specs:
+        load_model_bundles(signal_sides, buy_dir, sell_dir)
+        load_optional_quality_bundles(
+            target_group=config.target_group,
+            signal_sides=signal_sides,
+            universe=universe,
+            quality_buy_model_dir=q_buy_dir,
+            quality_sell_model_dir=q_sell_dir,
+        )
+    get_market_context_store()._ensure_loaded()
+
+
+def _scan_code_chunk(codes_chunk: List[str]) -> List[Tuple[str, Dict[str, List[Dict]], Optional[str]]]:
+    config_specs = _WORKER_STATE["config_specs"]
+    begin_time = _WORKER_STATE["begin_time"]
+    end_time = _WORKER_STATE["end_time"]
+    signal_sides = _WORKER_STATE["signal_sides"]
+    min_prob = _WORKER_STATE["min_prob"]
+    recent_bars = _WORKER_STATE["recent_bars"]
+    thresholds = _WORKER_STATE["thresholds"]
+    universe = _WORKER_STATE["universe"]
+    results: List[Tuple[str, Dict[str, List[Dict]], Optional[str]]] = []
+    for code in codes_chunk:
+        results.append(
+            scan_code_multi_configs(
+                code=code,
+                config_specs=config_specs,  # type: ignore[arg-type]
+                begin_time=begin_time,  # type: ignore[arg-type]
+                end_time=end_time,  # type: ignore[arg-type]
+                signal_sides=signal_sides,  # type: ignore[arg-type]
+                min_prob=min_prob,  # type: ignore[arg-type]
+                recent_bars=recent_bars,  # type: ignore[arg-type]
+                thresholds=thresholds,  # type: ignore[arg-type]
+                universe=universe,  # type: ignore[arg-type]
+            )
+        )
+    return results
+
+
+def _chunk_codes(codes: Sequence[str], worker_count: int) -> List[List[str]]:
+    if not codes:
+        return []
+    chunk_size = max(1, min(24, len(codes) // max(worker_count * 4, 1) or 1))
+    return [list(codes[i : i + chunk_size]) for i in range(0, len(codes), chunk_size)]
+
+
+def _finalize_group_output(
     *,
     config: BspProbabilityScanConfig,
     args,
     codes: List[str],
+    rows_by_code: Dict[str, List[Dict]],
+    failures: Dict[str, str],
     signal_sides: List[str],
     thresholds: List[float],
     worker_count: int,
+    buy_model_dir: Path,
+    sell_model_dir: Path,
     output_dir: Path,
+    started_at: str,
+    finished_at: str,
 ) -> Tuple[Dict, List[Dict]]:
-    buy_model_dir, sell_model_dir = resolve_model_dirs(config, args.universe)
-    started_at = datetime.now().isoformat(timespec="seconds")
-    rows_by_code: Dict[str, List[Dict]] = {}
-    failures: Dict[str, str] = {}
-
-    if worker_count == 1:
-        for code in codes:
-            _, code_rows, error = scan_code(
-                config,
-                code,
-                args.begin_time,
-                args.end_time,
-                signal_sides,
-                args.min_prob,
-                args.recent_bars,
-                thresholds,
-                str(buy_model_dir),
-                str(sell_model_dir),
-                args.universe,
-            )
-            if error:
-                failures[code] = error
-                print(f"{config.target_group}/{code}: 扫描失败，已跳过：{error}")
-                continue
-            rows_by_code[code] = code_rows
-            print(f"{config.target_group}/{code}: 候选 {len(code_rows)}")
-    else:
-        with ProcessPoolExecutor(max_workers=worker_count) as executor:
-            future_to_code = {
-                executor.submit(
-                    scan_code,
-                    config,
-                    code,
-                    args.begin_time,
-                    args.end_time,
-                    signal_sides,
-                    args.min_prob,
-                    args.recent_bars,
-                    thresholds,
-                    str(buy_model_dir),
-                    str(sell_model_dir),
-                    args.universe,
-                ): code
-                for code in codes
-            }
-            for future in as_completed(future_to_code):
-                code = future_to_code[future]
-                _, code_rows, error = future.result()
-                if error:
-                    failures[code] = error
-                    print(f"{config.target_group}/{code}: 扫描失败，已跳过：{error}")
-                    continue
-                rows_by_code[code] = code_rows
-                print(f"{config.target_group}/{code}: 候选 {len(code_rows)}")
-
     sort_by = getattr(args, "sort_by", "probability")
     min_quality = float(getattr(args, "min_quality", 0.0) or 0.0)
     rows: List[Dict] = []
@@ -260,7 +301,6 @@ def scan_config(
         )
     )
     filtered_rows = [row for row in rows if _passes_filters(row, args.min_prob, min_quality)]
-    finished_at = datetime.now().isoformat(timespec="seconds")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     write_csv(output_dir / "signals_all.csv", rows, thresholds, config.feature_names)
@@ -299,6 +339,238 @@ def scan_config(
     return summary, rows
 
 
+def scan_configs_unified(
+    *,
+    configs: List[BspProbabilityScanConfig],
+    args,
+    codes: List[str],
+    signal_sides: List[str],
+    thresholds: List[float],
+    worker_count: int,
+    output_dir: Path,
+) -> Tuple[List[Dict], List[Dict]]:
+    started_at = datetime.now().isoformat(timespec="seconds")
+    t_start = time.perf_counter()
+    data_db_path = str(Path(getattr(args, "data_db_path", DEFAULT_DB_PATH)).resolve())
+    os.environ["CHAN_CACHE_DB_PATH"] = data_db_path
+
+    model_dirs_by_group: Dict[str, Tuple[Path, Path]] = {}
+    config_specs: List[Tuple[BspProbabilityScanConfig, str, str, Optional[str], Optional[str]]] = []
+    for config in configs:
+        buy_dir, sell_dir = resolve_model_dirs(config, args.universe)
+        model_dirs_by_group[config.target_group] = (buy_dir, sell_dir)
+        config_specs.append((config, str(buy_dir), str(sell_dir), None, None))
+
+    rows_by_group_code: Dict[str, Dict[str, List[Dict]]] = {
+        config.target_group: {} for config in configs
+    }
+    failures_by_group: Dict[str, Dict[str, str]] = {
+        config.target_group: {} for config in configs
+    }
+    candidate_counts: Dict[str, int] = {config.target_group: 0 for config in configs}
+    completed = 0
+    total_codes = len(codes)
+    verbose_per_code = total_codes <= 50
+
+    def _record_result(code: str, group_rows: Dict[str, List[Dict]], error: Optional[str]) -> None:
+        nonlocal completed
+        completed += 1
+        if error:
+            for config in configs:
+                failures_by_group[config.target_group][code] = error
+            print(f"{code}: 扫描失败，已跳过：{error}", flush=True)
+            return
+        for config in configs:
+            grp = config.target_group
+            c_rows = group_rows.get(grp, [])
+            rows_by_group_code[grp][code] = c_rows
+            candidate_counts[grp] += len(c_rows)
+        if verbose_per_code:
+            counts_text = ", ".join(
+                f"{cfg.target_group}={len(group_rows.get(cfg.target_group, []))}"
+                for cfg in configs
+            )
+            print(f"[{completed}/{total_codes}] {code}: 候选 {counts_text}", flush=True)
+
+    if worker_count == 1:
+        _init_unified_worker(
+            config_specs,
+            args.begin_time,
+            args.end_time,
+            signal_sides,
+            args.min_prob,
+            args.recent_bars,
+            thresholds,
+            args.universe,
+            data_db_path,
+        )
+        for chunk in _chunk_codes(codes, worker_count=1):
+            for code, group_rows, error in _scan_code_chunk(chunk):
+                _record_result(code, group_rows, error)
+            if not verbose_per_code:
+                elapsed = max(time.perf_counter() - t_start, 1e-6)
+                rate = completed / elapsed
+                eta = (total_codes - completed) / rate if rate > 0 else 0.0
+                counts_text = ", ".join(f"{k}={v}" for k, v in candidate_counts.items())
+                print(
+                    f"[进度 {completed}/{total_codes} | {completed / total_codes * 100:.1f}% | "
+                    f"{rate:.1f}只/s | 预计剩余 {eta:.0f}s] 累计候选: {counts_text}",
+                    flush=True,
+                )
+    else:
+        chunks = _chunk_codes(codes, worker_count=worker_count)
+        with ProcessPoolExecutor(
+            max_workers=worker_count,
+            initializer=_init_unified_worker,
+            initargs=(
+                config_specs,
+                args.begin_time,
+                args.end_time,
+                signal_sides,
+                args.min_prob,
+                args.recent_bars,
+                thresholds,
+                args.universe,
+                data_db_path,
+            ),
+        ) as executor:
+            futures = [executor.submit(_scan_code_chunk, chunk) for chunk in chunks]
+            for future in as_completed(futures):
+                chunk_results = future.result()
+                for code, group_rows, error in chunk_results:
+                    _record_result(code, group_rows, error)
+                if not verbose_per_code:
+                    elapsed = max(time.perf_counter() - t_start, 1e-6)
+                    rate = completed / elapsed
+                    eta = (total_codes - completed) / rate if rate > 0 else 0.0
+                    counts_text = ", ".join(f"{k}={v}" for k, v in candidate_counts.items())
+                    print(
+                        f"[进度 {completed}/{total_codes} | {completed / total_codes * 100:.1f}% | "
+                        f"{rate:.1f}只/s | 预计剩余 {eta:.0f}s] 累计候选: {counts_text}",
+                        flush=True,
+                    )
+
+    finished_at = datetime.now().isoformat(timespec="seconds")
+    summaries: List[Dict] = []
+    all_rows: List[Dict] = []
+    for config in configs:
+        grp = config.target_group
+        buy_dir, sell_dir = model_dirs_by_group[grp]
+        summary, group_all_rows = _finalize_group_output(
+            config=config,
+            args=args,
+            codes=codes,
+            rows_by_code=rows_by_group_code[grp],
+            failures=failures_by_group[grp],
+            signal_sides=signal_sides,
+            thresholds=thresholds,
+            worker_count=worker_count,
+            buy_model_dir=buy_dir,
+            sell_model_dir=sell_dir,
+            output_dir=output_dir / grp,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+        summaries.append(summary)
+        all_rows.extend(group_all_rows)
+    return summaries, all_rows
+
+
+def scan_config(
+    *,
+    config: BspProbabilityScanConfig,
+    args,
+    codes: List[str],
+    signal_sides: List[str],
+    thresholds: List[float],
+    worker_count: int,
+    output_dir: Path,
+) -> Tuple[Dict, List[Dict]]:
+    buy_model_dir, sell_model_dir = resolve_model_dirs(config, args.universe)
+    started_at = datetime.now().isoformat(timespec="seconds")
+    data_db_path = str(Path(getattr(args, "data_db_path", DEFAULT_DB_PATH)).resolve())
+    os.environ["CHAN_CACHE_DB_PATH"] = data_db_path
+    config_specs = [(config, str(buy_model_dir), str(sell_model_dir), None, None)]
+    rows_by_code: Dict[str, List[Dict]] = {}
+    failures: Dict[str, str] = {}
+
+    if worker_count == 1:
+        _init_unified_worker(
+            config_specs,
+            args.begin_time,
+            args.end_time,
+            signal_sides,
+            args.min_prob,
+            args.recent_bars,
+            thresholds,
+            args.universe,
+            data_db_path,
+        )
+        for code in codes:
+            _, group_rows, error = scan_code_multi_configs(
+                code=code,
+                config_specs=config_specs,
+                begin_time=args.begin_time,
+                end_time=args.end_time,
+                signal_sides=signal_sides,
+                min_prob=args.min_prob,
+                recent_bars=args.recent_bars,
+                thresholds=thresholds,
+                universe=args.universe,
+            )
+            if error:
+                failures[code] = error
+                print(f"{config.target_group}/{code}: 扫描失败，已跳过：{error}")
+                continue
+            code_rows = group_rows.get(config.target_group, [])
+            rows_by_code[code] = code_rows
+            print(f"{config.target_group}/{code}: 候选 {len(code_rows)}")
+    else:
+        chunks = _chunk_codes(codes, worker_count=worker_count)
+        with ProcessPoolExecutor(
+            max_workers=worker_count,
+            initializer=_init_unified_worker,
+            initargs=(
+                config_specs,
+                args.begin_time,
+                args.end_time,
+                signal_sides,
+                args.min_prob,
+                args.recent_bars,
+                thresholds,
+                args.universe,
+                data_db_path,
+            ),
+        ) as executor:
+            futures = [executor.submit(_scan_code_chunk, chunk) for chunk in chunks]
+            for future in as_completed(futures):
+                for code, group_rows, error in future.result():
+                    if error:
+                        failures[code] = error
+                        print(f"{config.target_group}/{code}: 扫描失败，已跳过：{error}")
+                        continue
+                    code_rows = group_rows.get(config.target_group, [])
+                    rows_by_code[code] = code_rows
+                    print(f"{config.target_group}/{code}: 候选 {len(code_rows)}")
+
+    finished_at = datetime.now().isoformat(timespec="seconds")
+    return _finalize_group_output(
+        config=config,
+        args=args,
+        codes=codes,
+        rows_by_code=rows_by_code,
+        failures=failures,
+        signal_sides=signal_sides,
+        thresholds=thresholds,
+        worker_count=worker_count,
+        buy_model_dir=buy_model_dir,
+        sell_model_dir=sell_model_dir,
+        output_dir=output_dir,
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+
+
 def main() -> None:
     args = parse_args()
     if args.recent_bars < 0:
@@ -319,25 +591,22 @@ def main() -> None:
         f"signal_side={args.signal_side}, recent={recent_desc}, workers={worker_count}"
     )
 
-    summaries = []
-    all_rows: List[Dict] = []
+    configs = [CONFIG_BY_TARGET_GROUP[target_group] for target_group in target_groups]
     feature_names = []
-    for target_group in target_groups:
-        config = CONFIG_BY_TARGET_GROUP[target_group]
+    for config in configs:
         for feature_name in config.feature_names:
             if feature_name not in feature_names:
                 feature_names.append(feature_name)
-        summary, rows = scan_config(
-            config=config,
-            args=args,
-            codes=codes,
-            signal_sides=signal_sides,
-            thresholds=thresholds,
-            worker_count=worker_count,
-            output_dir=output_dir / target_group,
-        )
-        summaries.append(summary)
-        all_rows.extend(rows)
+
+    summaries, all_rows = scan_configs_unified(
+        configs=configs,
+        args=args,
+        codes=codes,
+        signal_sides=signal_sides,
+        thresholds=thresholds,
+        worker_count=worker_count,
+        output_dir=output_dir,
+    )
 
     all_rows.sort(
         key=lambda item: (

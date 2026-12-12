@@ -13,12 +13,24 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Avoid OpenMP / BLAS thread oversubscription and joblib/loky wmic subprocess overhead
+# across multiprocessing scan workers (must be set before importing numpy/sklearn).
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", "1")
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from BuySellPoint.BSPointList import CBSPointList
+from Chan import CChan
+from Common.CEnum import AUTYPE, DATA_SRC
+from Common.ChanException import CChanException, ErrCode
 from Common.ModelUniverse import (
     EQUITY_UNIVERSE,
     QUALITY_MODEL_DIRECTORIES,
@@ -27,9 +39,12 @@ from Common.ModelUniverse import (
 )
 from Debug.bsp_model_core import explain_single_prediction
 from Debug.strategy_demo7 import (
+    ALL_BSP_TYPES,
     CHILD_DB_KL_TYPE,
+    CHILD_KL_TYPE,
     CHILD_LV_IDX,
     DB_KL_TYPE,
+    MODEL_KL_TYPE,
     MODEL_LV_IDX,
     PARENT_DB_KL_TYPE,
     build_chan,
@@ -37,6 +52,7 @@ from Debug.strategy_demo7 import (
     ctime_to_date_str,
     ctime_to_str,
     get_stock_list_from_cache,
+    make_chan_config,
     normalize_cache_code,
     parse_code_list,
 )
@@ -48,6 +64,7 @@ from Debug.strategy_demo8 import (
 from Debug.bsp_point_in_time_label import (
     target_bsp_by_key,
 )
+from KLine.KLine_List import CKLine_List
 
 
 DEFAULT_DB_PATH = ROOT_DIR / "chan.db"
@@ -546,6 +563,245 @@ def score_chan_candidates(
     return rows
 
 
+def _union_main_bs_type(configs: Sequence[BspProbabilityScanConfig]) -> str:
+    bs_set = set()
+    for cfg in configs:
+        for item in str(cfg.main_bs_type).split(","):
+            token = item.strip()
+            if token:
+                bs_set.add(token)
+    ordered = [item for item in ALL_BSP_TYPES if item in bs_set]
+    return ",".join(ordered) if ordered else "1,1p,2,2s,3a,3b"
+
+
+def _compute_bsp_list_for_bs_type(level_chan: CKLine_List, bs_type: str, default_bs_type: str) -> CBSPointList:
+    if bs_type == default_bs_type:
+        return level_chan.bs_point_lst
+    conf = make_chan_config(bs_type, trigger_step=False)
+    bsp_lst = CBSPointList(bs_point_config=conf.bs_point_conf)
+    bsp_lst.cal(level_chan.bi_list, level_chan.seg_list)
+    return bsp_lst
+
+
+def _collect_group_candidates(
+    *,
+    config: BspProbabilityScanConfig,
+    code: str,
+    level_chan: CKLine_List,
+    sorted_bsp_list: List,
+    signal_sides: List[str],
+    recent_min_klu_idx: Optional[int],
+) -> List[Tuple[str, object, object]]:
+    selected: List[Tuple[str, object, object]] = []
+    for signal_side in signal_sides:
+        target_is_buy = signal_side == "buy"
+        if config.label_task == "stability":
+            bsps = target_bsp_by_key(
+                code=code,
+                signal_side=signal_side,
+                sorted_bsp_list=sorted_bsp_list,
+                target_is_buy=target_is_buy,
+                target_bsp_types=set(config.target_bsp_types),
+            )
+            candidates = [
+                (bsp.bi, bsp)
+                for bsp in sorted(bsps.values(), key=lambda item: int(item.bi.idx))
+            ]
+        elif config.label_task == "recognition":
+            candidates = [
+                (bi, None)
+                for bi in level_chan.bi_list
+                if bi.is_sure and bi_matches_signal_side(bi, target_is_buy)
+            ]
+        else:
+            raise ValueError(f"不支持的 label_task: {config.label_task}")
+
+        for bi, bsp in candidates:
+            entry_klu = bi.get_end_klu()
+            if recent_min_klu_idx is not None and int(entry_klu.idx) < recent_min_klu_idx:
+                continue
+            selected.append((signal_side, bi, bsp))
+    return selected
+
+
+def _link_parent_child_klus(parent_klus: List, child_klus: List) -> None:
+    """Link child KLUs to parent KLUs using CChan.load_iterator's exact `child.time <= parent.time` rule."""
+    c_idx = 0
+    n_child = len(child_klus)
+    for p_klu in parent_klus:
+        p_ts = p_klu.time.ts
+        while c_idx < n_child and child_klus[c_idx].time.ts <= p_ts:
+            c_klu = child_klus[c_idx]
+            p_klu.add_children(c_klu)
+            c_klu.set_parent(p_klu)
+            c_idx += 1
+
+
+def _build_child_level_chan(
+    code: str,
+    begin_time: str,
+    end_time: Optional[str],
+    base_bs_type: str,
+    parent_klus: List,
+) -> CKLine_List:
+    conf = make_chan_config(base_bs_type, trigger_step=False)
+    try:
+        child_chan = CChan(
+            code=code,
+            begin_time=begin_time,
+            end_time=end_time,
+            data_src=DATA_SRC.CACHE_DB,
+            lv_list=[CHILD_KL_TYPE],
+            config=conf,
+            autype=AUTYPE.QFQ,
+        )
+        child_level_chan = child_chan[0]
+    except CChanException as exc:
+        if exc.errcode == ErrCode.NO_DATA:
+            return CKLine_List(CHILD_KL_TYPE, conf=conf)
+        raise
+    child_klus = list(child_level_chan.klu_iter())
+    if child_klus:
+        _link_parent_child_klus(parent_klus, child_klus)
+    return child_level_chan
+
+
+def scan_code_multi_configs(
+    *,
+    code: str,
+    config_specs: Sequence[Tuple[BspProbabilityScanConfig, str, str, Optional[str], Optional[str]]],
+    begin_time: str,
+    end_time: Optional[str],
+    signal_sides: List[str],
+    min_prob: float,
+    recent_bars: int,
+    thresholds: List[float],
+    universe: str = EQUITY_UNIVERSE,
+) -> Tuple[str, Dict[str, List[Dict]], Optional[str]]:
+    """Scan a single stock across one or more target groups in a single non-step pass.
+
+    Two-stage lazy loading:
+    1. Build only the 30M level (`trigger_step=False`) and find candidates inside `recent_bars`.
+    2. Only when >= 1 candidate exists across requested groups, lazily load the 15M child level
+       and candidate-date-scoped DAY parent context, then score each matching group with its
+       exact `main_bs_type` BSP lists.
+    """
+    rows_by_group: Dict[str, List[Dict]] = {spec[0].target_group: [] for spec in config_specs}
+    try:
+        configs = [spec[0] for spec in config_specs]
+        base_bs_type = _union_main_bs_type(configs)
+        main_chan = CChan(
+            code=code,
+            begin_time=begin_time,
+            end_time=end_time,
+            data_src=DATA_SRC.CACHE_DB,
+            lv_list=[MODEL_KL_TYPE],
+            config=make_chan_config(base_bs_type, trigger_step=False),
+            autype=AUTYPE.QFQ,
+        )
+        level_chan = main_chan[0]
+        final_klus = list(level_chan.klu_iter())
+        if not final_klus:
+            return code, rows_by_group, None
+
+        recent_min_klu_idx = None
+        if recent_bars > 0:
+            recent_min_klu_idx = int(final_klus[max(0, len(final_klus) - recent_bars)].idx)
+
+        group_plans = []
+        needed_dates = set()
+        for config, buy_model_dir, sell_model_dir, q_buy_dir, q_sell_dir in config_specs:
+            bsp_lst = _compute_bsp_list_for_bs_type(level_chan, config.main_bs_type, base_bs_type)
+            sorted_bsp_list = bsp_lst.getSortedBspList()
+            candidates = _collect_group_candidates(
+                config=config,
+                code=code,
+                level_chan=level_chan,
+                sorted_bsp_list=sorted_bsp_list,
+                signal_sides=signal_sides,
+                recent_min_klu_idx=recent_min_klu_idx,
+            )
+            if not candidates:
+                continue
+            for _side, bi, _bsp in candidates:
+                needed_dates.add(ctime_to_date_str(bi.get_end_klu().time))
+            group_plans.append(
+                (config, buy_model_dir, sell_model_dir, q_buy_dir, q_sell_dir, sorted_bsp_list, candidates)
+            )
+
+        if not group_plans:
+            return code, rows_by_group, None
+
+        pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
+        parent_dates, parent_context_by_date = build_parent_level_context(
+            code, begin_time, end_time, needed_dates=needed_dates
+        )
+        child_level_chan = _build_child_level_chan(
+            code, begin_time, end_time, base_bs_type, final_klus
+        )
+        orig_child_bsp_lst = child_level_chan.bs_point_lst
+        child_bsp_cache: Dict[str, CBSPointList] = {base_bs_type: orig_child_bsp_lst}
+
+        for config, buy_model_dir, sell_model_dir, q_buy_dir, q_sell_dir, sorted_bsp_list, candidates in group_plans:
+            model_bundles = load_model_bundles(signal_sides, buy_model_dir, sell_model_dir)
+            quality_bundles = load_optional_quality_bundles(
+                target_group=config.target_group,
+                signal_sides=signal_sides,
+                universe=universe,
+                quality_buy_model_dir=q_buy_dir,
+                quality_sell_model_dir=q_sell_dir,
+            )
+            child_bsp_lst = child_bsp_cache.get(config.main_bs_type)
+            if child_bsp_lst is None:
+                child_bsp_lst = _compute_bsp_list_for_bs_type(
+                    child_level_chan, config.main_bs_type, base_bs_type
+                )
+                child_bsp_cache[config.main_bs_type] = child_bsp_lst
+            child_level_chan.bs_point_lst = child_bsp_lst
+
+            rows: List[Dict] = []
+            for signal_side, bi, bsp in candidates:
+                model, feature_meta, model_dir = model_bundles[signal_side]
+                quality_bundle = quality_bundles.get(signal_side)
+                row = score_candidate_row(
+                    config=config,
+                    code=code,
+                    signal_side=signal_side,
+                    bi=bi,
+                    bsp=bsp,
+                    final_klus=final_klus,
+                    pos_by_idx=pos_by_idx,
+                    sorted_bsp_list=sorted_bsp_list,
+                    parent_dates=parent_dates,
+                    parent_context_by_date=parent_context_by_date,
+                    child_level_chan=child_level_chan,
+                    decision_time=None,
+                    min_prob=min_prob,
+                    thresholds=thresholds,
+                    model=model,
+                    feature_meta=feature_meta,
+                    model_dir=model_dir,
+                    level_chan=level_chan,
+                    quality_bundle=quality_bundle,
+                )
+                if row is not None:
+                    rows.append(row)
+            rows.sort(
+                key=lambda item: (
+                    -float(item["probability"]),
+                    item["open_time"],
+                    item["code"],
+                    item["signal_side"],
+                )
+            )
+            rows_by_group[config.target_group] = rows
+
+        child_level_chan.bs_point_lst = orig_child_bsp_lst
+        return code, rows_by_group, None
+    except Exception as exc:
+        return code, rows_by_group, str(exc)
+
+
 def scan_code(
     config: BspProbabilityScanConfig,
     code: str,
@@ -561,35 +817,20 @@ def scan_code(
     quality_buy_model_dir: Optional[str] = None,
     quality_sell_model_dir: Optional[str] = None,
 ) -> Tuple[str, List[Dict], Optional[str]]:
-    try:
-        model_bundles = load_model_bundles(signal_sides, buy_model_dir, sell_model_dir)
-        quality_bundles = load_optional_quality_bundles(
-            target_group=config.target_group,
-            signal_sides=signal_sides,
-            universe=universe,
-            quality_buy_model_dir=quality_buy_model_dir,
-            quality_sell_model_dir=quality_sell_model_dir,
-        )
-        parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
-        chan = build_scan_chan(config, code, begin_time, end_time)
-        for _ in chan.step_load():
-            pass
-        rows = score_chan_candidates(
-            config=config,
-            chan=chan,
-            code=code,
-            parent_dates=parent_dates,
-            parent_context_by_date=parent_context_by_date,
-            signal_sides=signal_sides,
-            min_prob=min_prob,
-            recent_bars=recent_bars,
-            thresholds=thresholds,
-            model_bundles=model_bundles,
-            quality_bundles=quality_bundles,
-        )
-        return code, rows, None
-    except Exception as exc:
-        return code, [], str(exc)
+    _, rows_by_group, error = scan_code_multi_configs(
+        code=code,
+        config_specs=[(config, buy_model_dir, sell_model_dir, quality_buy_model_dir, quality_sell_model_dir)],
+        begin_time=begin_time,
+        end_time=end_time,
+        signal_sides=signal_sides,
+        min_prob=min_prob,
+        recent_bars=recent_bars,
+        thresholds=thresholds,
+        universe=universe,
+    )
+    if error:
+        return code, [], error
+    return code, rows_by_group.get(config.target_group, []), None
 
 
 def collect_codes(args) -> List[str]:

@@ -12,7 +12,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import pstdev
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -41,6 +41,7 @@ DB_KL_TYPE = "30M"
 CHILD_DB_KL_TYPE = "15M"
 PARENT_DB_KL_TYPE = "DAY"
 TARGET_BSP_TYPES = {"1", "1p"}
+ALL_BSP_TYPES = ("1", "1p", "2", "2s", "3a", "3b")
 MODEL_LV_IDX = 0
 CHILD_LV_IDX = 1
 PARENT_BSP_TYPES = ("1", "1p", "2", "2s", "3a", "3b")
@@ -429,20 +430,24 @@ def make_chan_config(bs_type: str, trigger_step: bool = True) -> CChanConfig:
         "skip_step": 0,
         "kl_data_check": False,
         "divergence_rate": float("inf"),
-        "bsp2_follow_1": False,
-        "bsp3_follow_1": False,
+        "bsp2_follow_1": True,
+        "bsp3_follow_1": True,
         "min_zs_cnt": 0,
         "bs1_peak": False,
         "macd_algo": "peak",
         "bs_type": bs_type,
         "print_warning": True,
-        "zs_algo": "normal",
+        "bi_algo": "normal",
+        "bi_fx_check": "half",
+        "zs_algo": "auto",
+        "one_bi_zs": False,
+        "left_seg_method": "all",
     })
     return config
 
 
-def build_chan(code: str, begin_time: str, end_time: Optional[str]) -> CChan:
-    config = make_chan_config("1,1p", trigger_step=True)
+def build_chan(code: str, begin_time: str, end_time: Optional[str], main_bs_type: str = "1,1p") -> CChan:
+    config = make_chan_config(main_bs_type, trigger_step=True)
     return CChan(
         code=code,
         begin_time=begin_time,
@@ -467,67 +472,127 @@ def build_parent_chan(code: str, begin_time: str, end_time: Optional[str]) -> CC
     )
 
 
-def build_parent_level_context(code: str, begin_time: str, end_time: Optional[str]) -> Tuple[List[str], Dict[str, Dict[str, float]]]:
-    context_by_date: Dict[str, Dict[str, float]] = {}
+def _build_parent_snapshot_context(parent_level, parent_klus: List, pos: int) -> Dict[str, float]:
+    last_klu = parent_klus[pos]
+    high_low_range = float(last_klu.high) - float(last_klu.low)
+    context = {
+        "parent_close": float(last_klu.close),
+        "parent_return": safe_div(float(last_klu.close) - float(last_klu.open), float(last_klu.open)),
+        "parent_range": safe_div(float(last_klu.high) - float(last_klu.low), float(last_klu.open)),
+        "parent_close_pos": safe_div(float(last_klu.close) - float(last_klu.low), high_low_range, 0.5),
+        "parent_volume_ratio_5": ratio_to_recent_avg(parent_klus, pos, DATA_FIELD.FIELD_VOLUME, 5),
+        "parent_turnrate": trade_metric(last_klu, DATA_FIELD.FIELD_TURNRATE) or 0.0,
+        "parent_turnrate_ratio_5": ratio_to_recent_avg(parent_klus, pos, DATA_FIELD.FIELD_TURNRATE, 5),
+        "parent_bi_count": float(len(parent_level.bi_list)),
+        "parent_last_bi_dir_up": 0.0,
+        "parent_last_bi_is_sure": 0.0,
+        "parent_latest_bsp_exists": 0.0,
+        "parent_latest_bsp_is_buy": 0.0,
+        "parent_latest_bsp_price_change": 0.0,
+        "parent_latest_bsp_bi_gap": 0.0,
+        "parent_latest_bsp_klu_gap": 0.0,
+        "parent_latest_bsp_divergence_rate": 0.0,
+    }
+    for bsp_type in PARENT_BSP_TYPES:
+        context[f"parent_latest_bsp_type_{bsp_type}"] = 0.0
+
+    if len(parent_level.bi_list) > 0:
+        last_bi = parent_level.bi_list[-1]
+        context["parent_last_bi_dir_up"] = float(bool(last_bi.is_up()))
+        context["parent_last_bi_is_sure"] = float(bool(last_bi.is_sure))
+
+    latest_parent_bsp_list = parent_level.bs_point_lst.get_latest_bsp(1)
+    if latest_parent_bsp_list:
+        latest_parent_bsp = latest_parent_bsp_list[0]
+        bsp_price = float(latest_parent_bsp.klu.close)
+        context.update({
+            "parent_latest_bsp_exists": 1.0,
+            "parent_latest_bsp_is_buy": float(bool(latest_parent_bsp.is_buy)),
+            "parent_latest_bsp_price_change": safe_div(float(last_klu.close) - bsp_price, bsp_price),
+            "parent_latest_bsp_bi_gap": float(len(parent_level.bi_list) - 1 - latest_parent_bsp.bi.idx),
+            "parent_latest_bsp_klu_gap": float(last_klu.idx - latest_parent_bsp.klu.idx),
+        })
+        for bsp_type in str(latest_parent_bsp.type2str()).split(","):
+            bsp_type = bsp_type.strip()
+            if bsp_type:
+                context[f"parent_latest_bsp_type_{bsp_type}"] = 1.0
+        for feature_name, value in latest_parent_bsp.features.items():
+            if feature_name != "divergence_rate" or value is None:
+                continue
+            try:
+                context["parent_latest_bsp_divergence_rate"] = float(value)
+            except (TypeError, ValueError):
+                pass
+    return context
+
+
+def build_parent_level_context(
+    code: str,
+    begin_time: str,
+    end_time: Optional[str],
+    needed_dates: Optional[Iterable[str]] = None,
+) -> Tuple[List[str], Dict[str, Dict[str, float]]]:
+    if needed_dates is not None:
+        needed_set = {str(d) for d in needed_dates if d}
+        if not needed_set:
+            return [], {}
+        from DataAPI.CacheDBAPI import CCacheDBAPI
+
+        api = CCacheDBAPI(
+            code=code,
+            k_type=PARENT_KL_TYPE,
+            begin_date=begin_time,
+            end_date=end_time,
+            autype=AUTYPE.QFQ,
+        )
+        daily_klus = list(api.get_kl_data())
+        if not daily_klus:
+            return [], {}
+        all_parent_dates = [ctime_to_date_str(klu.time) for klu in daily_klus]
+        target_indices = {
+            pos
+            for pos in (bisect_left(all_parent_dates, d) - 1 for d in needed_set)
+            if pos >= 0
+        }
+        if not target_indices:
+            return all_parent_dates, {}
+
+        min_idx = min(target_indices)
+        max_idx = max(target_indices)
+        parent_chan = build_parent_chan(code, begin_time, end_time)
+        parent_level = parent_chan[0]
+        parent_level.step_calculation = False
+        context_by_date: Dict[str, Dict[str, float]] = {}
+        pre_klu = None
+        for idx in range(max_idx + 1):
+            klu = daily_klus[idx]
+            klu.set_idx(idx)
+            klu.kl_type = PARENT_KL_TYPE
+            klu.set_pre_klu(pre_klu)
+            pre_klu = klu
+            parent_level.add_single_klu(klu)
+            if idx == min_idx:
+                parent_level.cal_seg_and_zs()
+                parent_level.step_calculation = True
+            if idx in target_indices:
+                context_by_date[all_parent_dates[idx]] = _build_parent_snapshot_context(
+                    parent_level, daily_klus, idx
+                )
+        return all_parent_dates, context_by_date
+
+    context_by_date = {}
     parent_chan = build_parent_chan(code, begin_time, end_time)
+    parent_klus: List = []
     for parent_snapshot in parent_chan.step_load():
         parent_level = parent_snapshot[0]
-        parent_klus = list(parent_level.klu_iter())
-        if not parent_klus:
+        if len(parent_level) == 0:
             continue
-        last_klu = parent_klus[-1]
+        last_klu = parent_level[-1][-1]
+        parent_klus.append(last_klu)
         pos = len(parent_klus) - 1
-        high_low_range = float(last_klu.high) - float(last_klu.low)
-        context = {
-            "parent_close": float(last_klu.close),
-            "parent_return": safe_div(float(last_klu.close) - float(last_klu.open), float(last_klu.open)),
-            "parent_range": safe_div(float(last_klu.high) - float(last_klu.low), float(last_klu.open)),
-            "parent_close_pos": safe_div(float(last_klu.close) - float(last_klu.low), high_low_range, 0.5),
-            "parent_volume_ratio_5": ratio_to_recent_avg(parent_klus, pos, DATA_FIELD.FIELD_VOLUME, 5),
-            "parent_turnrate": trade_metric(last_klu, DATA_FIELD.FIELD_TURNRATE) or 0.0,
-            "parent_turnrate_ratio_5": ratio_to_recent_avg(parent_klus, pos, DATA_FIELD.FIELD_TURNRATE, 5),
-            "parent_bi_count": float(len(parent_level.bi_list)),
-            "parent_last_bi_dir_up": 0.0,
-            "parent_last_bi_is_sure": 0.0,
-            "parent_latest_bsp_exists": 0.0,
-            "parent_latest_bsp_is_buy": 0.0,
-            "parent_latest_bsp_price_change": 0.0,
-            "parent_latest_bsp_bi_gap": 0.0,
-            "parent_latest_bsp_klu_gap": 0.0,
-            "parent_latest_bsp_divergence_rate": 0.0,
-        }
-        for bsp_type in PARENT_BSP_TYPES:
-            context[f"parent_latest_bsp_type_{bsp_type}"] = 0.0
-
-        if len(parent_level.bi_list) > 0:
-            last_bi = parent_level.bi_list[-1]
-            context["parent_last_bi_dir_up"] = float(bool(last_bi.is_up()))
-            context["parent_last_bi_is_sure"] = float(bool(last_bi.is_sure))
-
-        latest_parent_bsp_list = parent_snapshot.get_latest_bsp(idx=0, number=1)
-        if latest_parent_bsp_list:
-            latest_parent_bsp = latest_parent_bsp_list[0]
-            bsp_price = float(latest_parent_bsp.klu.close)
-            context.update({
-                "parent_latest_bsp_exists": 1.0,
-                "parent_latest_bsp_is_buy": float(bool(latest_parent_bsp.is_buy)),
-                "parent_latest_bsp_price_change": safe_div(float(last_klu.close) - bsp_price, bsp_price),
-                "parent_latest_bsp_bi_gap": float(len(parent_level.bi_list) - 1 - latest_parent_bsp.bi.idx),
-                "parent_latest_bsp_klu_gap": float(last_klu.idx - latest_parent_bsp.klu.idx),
-            })
-            for bsp_type in str(latest_parent_bsp.type2str()).split(","):
-                bsp_type = bsp_type.strip()
-                if bsp_type:
-                    context[f"parent_latest_bsp_type_{bsp_type}"] = 1.0
-            for feature_name, value in latest_parent_bsp.features.items():
-                if feature_name != "divergence_rate" or value is None:
-                    continue
-                try:
-                    context["parent_latest_bsp_divergence_rate"] = float(value)
-                except (TypeError, ValueError):
-                    pass
-
-        context_by_date[ctime_to_date_str(last_klu.time)] = context
+        context_by_date[ctime_to_date_str(last_klu.time)] = _build_parent_snapshot_context(
+            parent_level, parent_klus, pos
+        )
     parent_dates = sorted(context_by_date)
     return parent_dates, context_by_date
 
@@ -545,11 +610,13 @@ def collect_buy_signals(
     code: str,
     parent_dates: Optional[List[str]] = None,
     parent_context_by_date: Optional[Dict[str, Dict[str, float]]] = None,
+    target_bsp_types: Optional[Set[str]] = None,
 ) -> Tuple[List[SignalSample], List]:
     samples: List[SignalSample] = []
     seen_bsp_klu_idx = set()
     parent_dates = parent_dates or []
     parent_context_by_date = parent_context_by_date or {}
+    target_bsp_types = target_bsp_types or TARGET_BSP_TYPES
 
     for chan_snapshot in chan.step_load():
         level_chan = chan_snapshot[MODEL_LV_IDX]
@@ -565,7 +632,7 @@ def collect_buy_signals(
         if not last_bsp.is_buy:
             continue
         bsp_types = {bsp_type.strip() for bsp_type in str(last_bsp.type2str()).split(",") if bsp_type.strip()}
-        if not bsp_types & TARGET_BSP_TYPES:
+        if not bsp_types & target_bsp_types:
             continue
         if last_bsp.klu.idx in seen_bsp_klu_idx:
             continue
@@ -707,19 +774,42 @@ def get_stock_list_from_cache(
         if industry:
             rows = conn.execute(
                 """
-                SELECT DISTINCT k.code
-                FROM kline_data AS k
-                JOIN stock_info AS s ON s.code = k.code
-                WHERE k.kl_type = ? AND s.industry = ?
-                ORDER BY k.code
+                SELECT s.code
+                FROM stock_info AS s
+                WHERE s.industry = ?
+                  AND EXISTS (
+                      SELECT 1 FROM kline_data AS k
+                      WHERE k.code = s.code AND k.kl_type = ?
+                  )
+                ORDER BY s.code
                 """,
-                (kl_type, industry),
+                (industry, kl_type),
             ).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT DISTINCT code FROM kline_data WHERE kl_type=? ORDER BY code",
-                (kl_type,),
-            ).fetchall()
+            try:
+                rows = conn.execute(
+                    """
+                    WITH RECURSIVE codes(c) AS (
+                        SELECT MIN(code) FROM kline_data
+                        UNION ALL
+                        SELECT (SELECT MIN(code) FROM kline_data WHERE code > c)
+                        FROM codes WHERE c IS NOT NULL
+                    )
+                    SELECT c FROM codes
+                    WHERE c IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM kline_data AS k
+                          WHERE k.code = c AND k.kl_type = ?
+                      )
+                    ORDER BY c
+                    """,
+                    (kl_type,),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = conn.execute(
+                    "SELECT DISTINCT code FROM kline_data WHERE kl_type=? ORDER BY code",
+                    (kl_type,),
+                ).fetchall()
     return [row[0] for row in rows]
 
 
@@ -806,6 +896,37 @@ def parse_float_list(value_text: Optional[str]) -> List[float]:
     if not value_text:
         return []
     return [float(value.strip()) for value in value_text.split(",") if value.strip()]
+
+
+def parse_bsp_type_list(value_text: Optional[str]) -> List[str]:
+    if not value_text:
+        return []
+    raw_values = [value.strip() for value in value_text.split(",") if value.strip()]
+    invalid_values = [value for value in raw_values if value not in ALL_BSP_TYPES]
+    if invalid_values:
+        raise ValueError(f"不支持的买点类型: {', '.join(invalid_values)}；支持: {', '.join(ALL_BSP_TYPES)}")
+
+    result = []
+    seen = set()
+    for bsp_type in ALL_BSP_TYPES:
+        if bsp_type in raw_values and bsp_type not in seen:
+            result.append(bsp_type)
+            seen.add(bsp_type)
+    return result
+
+
+def resolve_main_bs_type(target_bsp_types: Set[str], main_bs_type_text: Optional[str]) -> str:
+    if main_bs_type_text:
+        main_bsp_types = set(parse_bsp_type_list(main_bs_type_text))
+        missing_types = target_bsp_types - main_bsp_types
+        if missing_types:
+            raise ValueError(f"--main-bs-type 必须包含 --target-bsp-types：缺少 {', '.join(sorted(missing_types))}")
+        return ",".join(bsp_type for bsp_type in ALL_BSP_TYPES if bsp_type in main_bsp_types)
+
+    main_bsp_types = set(target_bsp_types)
+    if target_bsp_types & {"2", "2s", "3a", "3b"}:
+        main_bsp_types.update({"1", "1p"})
+    return ",".join(bsp_type for bsp_type in ALL_BSP_TYPES if bsp_type in main_bsp_types)
 
 
 def metric_or_none(func, y_true, y_score) -> Optional[float]:
@@ -1403,7 +1524,13 @@ def codes_digest(codes: List[str]) -> str:
     return hashlib.sha256(joined_codes.encode("utf-8")).hexdigest()
 
 
-def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict:
+def build_run_config(
+    args,
+    codes: List[str],
+    split_info: Dict[str, str],
+    target_bsp_types: Set[str],
+    main_bs_type: str,
+) -> Dict:
     model_params = dict(MODEL_PARAMS)
     model_params["random_state"] = args.random_state
     return {
@@ -1412,8 +1539,8 @@ def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict
         "horizon": args.horizon,
         "take_profit": args.take_profit,
         "stop_loss": args.stop_loss,
-        "target_bsp_types": sorted(TARGET_BSP_TYPES),
-        "main_bs_type": "1,1p",
+        "target_bsp_types": [bsp_type for bsp_type in ALL_BSP_TYPES if bsp_type in target_bsp_types],
+        "main_bs_type": main_bs_type,
         "parent_bs_type": "1,2,3a,1p,2s,3b",
         "data_src": DATA_SRC.CACHE_DB.name,
         "model_kl_type": DB_KL_TYPE,
@@ -1454,10 +1581,18 @@ def collect_labeled_buy_signals_for_code(
     horizon: int,
     take_profit: float,
     stop_loss: float,
+    target_bsp_types: Set[str],
+    main_bs_type: str,
 ) -> Tuple[str, List[SignalSample]]:
     parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
-    chan = build_chan(code, begin_time, end_time)
-    code_samples, final_klus = collect_buy_signals(chan, code, parent_dates, parent_context_by_date)
+    chan = build_chan(code, begin_time, end_time, main_bs_type)
+    code_samples, final_klus = collect_buy_signals(
+        chan,
+        code,
+        parent_dates,
+        parent_context_by_date,
+        target_bsp_types,
+    )
     labeled_code_samples = label_samples(code_samples, final_klus, horizon, take_profit, stop_loss)
     return code, labeled_code_samples
 
@@ -1481,6 +1616,8 @@ def collect_labeled_buy_signals(
     take_profit: float,
     stop_loss: float,
     signal_workers: int,
+    target_bsp_types: Set[str],
+    main_bs_type: str,
 ) -> List[SignalSample]:
     worker_count = resolve_signal_workers(signal_workers, len(codes))
     samples_by_code: Dict[str, List[SignalSample]] = {}
@@ -1495,6 +1632,8 @@ def collect_labeled_buy_signals(
                     horizon,
                     take_profit,
                     stop_loss,
+                    target_bsp_types,
+                    main_bs_type,
                 )
                 samples_by_code[code] = labeled_code_samples
                 print(f"{code}: 有效样本 {len(labeled_code_samples)}")
@@ -1512,6 +1651,8 @@ def collect_labeled_buy_signals(
                     horizon,
                     take_profit,
                     stop_loss,
+                    target_bsp_types,
+                    main_bs_type,
                 ): code
                 for code in codes
             }
@@ -1541,6 +1682,8 @@ def parse_args():
     parser.add_argument("--horizon", type=int, default=20, help="向后观察多少根30M K线。")
     parser.add_argument("--take-profit", type=float, default=0.05, help="先触发该收益则标签为1。")
     parser.add_argument("--stop-loss", type=float, default=0.03, help="先触发该回撤则标签为0。")
+    parser.add_argument("--target-bsp-types", default="1,1p", help="用于生成样本的买点类型，逗号分隔；支持 1,1p,2,2s,3a,3b。")
+    parser.add_argument("--main-bs-type", default=None, help="底层 Chan 计算的买卖点类型，逗号分隔；默认等于目标类型，并在二/三买时自动补 1,1p。")
     parser.add_argument("--train-ratio", type=float, default=0.7, help="未指定 --split-time 时，按时间排序后的训练样本占比。")
     parser.add_argument("--random-state", type=int, default=42)
     parser.add_argument("--trade-cost", type=float, default=0.001, help="单笔交易买卖合计成本；仅用于评估扣成本后收益，默认0.001。")
@@ -1557,6 +1700,10 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     output_dir = Path(args.output_dir)
+    target_bsp_types = set(parse_bsp_type_list(args.target_bsp_types))
+    if not target_bsp_types:
+        raise ValueError("--target-bsp-types 至少需要指定一个买点类型。")
+    main_bs_type = resolve_main_bs_type(target_bsp_types, args.main_bs_type)
 
     if args.all:
         codes = get_stock_list_from_cache(DB_KL_TYPE)
@@ -1573,6 +1720,8 @@ if __name__ == "__main__":
         args.take_profit,
         args.stop_loss,
         args.signal_workers,
+        target_bsp_types,
+        main_bs_type,
     )
 
     if not samples:
@@ -1607,7 +1756,7 @@ if __name__ == "__main__":
     metrics["test_period"] = split_info["test_period"]
     metrics["train_code_count"] = len({sample.code for sample in train_samples})
     metrics["test_code_count"] = len({sample.code for sample in test_samples})
-    metrics["run_config"] = build_run_config(args, codes, split_info)
+    metrics["run_config"] = build_run_config(args, codes, split_info, target_bsp_types, main_bs_type)
     if args.walk_forward:
         walk_forward_test_periods = parse_period_list(args.walk_forward_test_periods)
         if walk_forward_test_periods is None:

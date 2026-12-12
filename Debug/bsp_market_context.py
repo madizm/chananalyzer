@@ -6,7 +6,9 @@ any intraday or future look-ahead leakage during both historical training and li
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
+import threading
 from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -109,7 +111,69 @@ class MarketContextStore:
         self._breadth_rank_map: Dict[Tuple[str, str, str], Tuple[float, float]] = {}
         self._market_map: Dict[Tuple[str, str], Tuple[float, ...]] = {}
         self._rps_dates: List[str] = []
-        self._rps_map: Dict[Tuple[str, str], Tuple[float, ...]] = {}
+        self._has_rps_table: bool = False
+        self._rps_cache: Dict[Tuple[str, str], Optional[Tuple[float, ...]]] = {}
+        self._tls = threading.local()
+
+    def _get_rps_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._tls, "conn", None)
+        conn_mtime = getattr(self._tls, "conn_mtime", None)
+        if conn is not None and conn_mtime == self._mtime:
+            return conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        resolved = self.db_path.resolve()
+        try:
+            conn = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)
+        except sqlite3.OperationalError:
+            conn = sqlite3.connect(resolved)
+        conn.execute("PRAGMA cache_size = -8192")
+        self._tls.conn = conn
+        self._tls.conn_mtime = self._mtime
+        return conn
+
+    def _lookup_rps(self, r_date: str, candidates: List[str]) -> Optional[Tuple[float, ...]]:
+        if not self._has_rps_table:
+            return None
+        for cand in candidates:
+            key = (r_date, cand)
+            if key in self._rps_cache:
+                cached = self._rps_cache[key]
+                if cached is not None:
+                    return cached
+                continue
+            try:
+                conn = self._get_rps_conn()
+                row = conn.execute(
+                    """
+                    SELECT rps5, rps20, rps50, rps120, rps250, near_high, selected
+                    FROM stock_rps_daily
+                    WHERE code = ? AND date = ?
+                    LIMIT 1
+                    """,
+                    (cand, r_date),
+                ).fetchone()
+            except sqlite3.Error:
+                return None
+            if row is None:
+                self._rps_cache[key] = None
+                continue
+            r5, r20, r50, r120, r250, nh, sel = row
+            vals = (
+                float(r5) if r5 is not None else math.nan,
+                float(r20) if r20 is not None else math.nan,
+                float(r50) if r50 is not None else math.nan,
+                float(r120) if r120 is not None else math.nan,
+                float(r250) if r250 is not None else math.nan,
+                float(nh) if nh is not None else math.nan,
+                float(sel or 0),
+            )
+            self._rps_cache[key] = vals
+            return vals
+        return None
 
     def _ensure_loaded(self) -> None:
         if not self.db_path.exists():
@@ -127,8 +191,8 @@ class MarketContextStore:
         breadth_map: Dict[Tuple[str, str, str], Tuple[float, ...]] = {}
         sector_rows_by_day_metric: Dict[Tuple[str, str], List[Tuple[str, float, float]]] = {}
         market_acc: Dict[Tuple[str, str], List[Tuple[float, float, float, float]]] = {}
-        rps_dates_set = set()
-        rps_map: Dict[Tuple[str, str], Tuple[float, ...]] = {}
+        rps_dates: List[str] = []
+        has_rps_table = False
 
         try:
             with sqlite3.connect(self.db_path) as conn:
@@ -174,23 +238,24 @@ class MarketContextStore:
                             )
 
                 if "stock_rps_daily" in tables:
-                    for date, code, r5, r20, r50, r120, r250, nh, sel in cur.execute(
-                        """
-                        SELECT date, code, rps5, rps20, rps50, rps120, rps250, near_high, selected
-                        FROM stock_rps_daily
-                        """
-                    ):
-                        d = str(date)
-                        rps_dates_set.add(d)
-                        rps_map[(d, str(code))] = (
-                            float(r5) if r5 is not None else math.nan,
-                            float(r20) if r20 is not None else math.nan,
-                            float(r50) if r50 is not None else math.nan,
-                            float(r120) if r120 is not None else math.nan,
-                            float(r250) if r250 is not None else math.nan,
-                            float(nh) if nh is not None else math.nan,
-                            float(sel or 0),
-                        )
+                    has_rps_table = True
+                    try:
+                        rows = cur.execute(
+                            """
+                            WITH RECURSIVE d(dt) AS (
+                                SELECT MIN(date) FROM stock_rps_daily
+                                UNION ALL
+                                SELECT (SELECT MIN(date) FROM stock_rps_daily WHERE date > dt)
+                                FROM d WHERE dt IS NOT NULL
+                            )
+                            SELECT dt FROM d WHERE dt IS NOT NULL ORDER BY dt
+                            """
+                        ).fetchall()
+                    except sqlite3.Error:
+                        rows = cur.execute(
+                            "SELECT DISTINCT date FROM stock_rps_daily ORDER BY date"
+                        ).fetchall()
+                    rps_dates = [str(row[0]) for row in rows if row[0] is not None]
         except sqlite3.Error:
             pass
 
@@ -229,8 +294,9 @@ class MarketContextStore:
         self._breadth_map = breadth_map
         self._breadth_rank_map = breadth_rank_map
         self._market_map = market_map
-        self._rps_dates = sorted(rps_dates_set)
-        self._rps_map = rps_map
+        self._rps_dates = rps_dates
+        self._has_rps_table = has_rps_table
+        self._rps_cache = {}
         self._mtime = current_mtime
         self._loaded = True
 
@@ -299,11 +365,7 @@ class MarketContextStore:
             r_idx = bisect_left(self._rps_dates, day_str) - 1
             if r_idx >= 0:
                 r_date = self._rps_dates[r_idx]
-                rv = None
-                for cand in candidates:
-                    rv = self._rps_map.get((r_date, cand))
-                    if rv is not None:
-                        break
+                rv = self._lookup_rps(r_date, candidates)
                 if rv is not None:
                     feat["rps5"] = rv[0]
                     feat["rps20"] = rv[1]
@@ -321,7 +383,10 @@ class MarketContextStore:
 _STORE_CACHE: Dict[Path, MarketContextStore] = {}
 
 
-def get_market_context_store(db_path: Path = DEFAULT_DB_PATH) -> MarketContextStore:
+def get_market_context_store(db_path: Optional[Path] = None) -> MarketContextStore:
+    if db_path is None:
+        env_path = os.environ.get("CHAN_CACHE_DB_PATH")
+        db_path = Path(env_path) if env_path else DEFAULT_DB_PATH
     resolved = Path(db_path).resolve()
     store = _STORE_CACHE.get(resolved)
     if store is None:
