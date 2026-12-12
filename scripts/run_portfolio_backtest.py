@@ -133,7 +133,12 @@ def parse_args():
     parser.add_argument("--end-time", default=None)
     parser.add_argument("--initial-capital", type=float, default=1_000_000.0)
     parser.add_argument("--max-positions", type=int, default=10)
-    parser.add_argument("--exec-mode", choices=["next_open", "same_close"], default="next_open")
+    parser.add_argument(
+        "--exec-mode",
+        choices=["next_open", "same_close", "eod_next_open"],
+        default="next_open",
+        help="执行模式：next_open=逐30M下根开盘 / same_close=同根收盘 / eod_next_open=18:30盘后快照->次日开盘。",
+    )
     parser.add_argument("--groups", default="first,second", help="允许交易的买点组，逗号分隔。")
     parser.add_argument("--min-prob", type=float, default=0.0)
     parser.add_argument("--min-quality", type=float, default=0.45)

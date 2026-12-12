@@ -29,7 +29,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from BuySellPoint.BSPointList import CBSPointList
 from Chan import CChan
-from Common.CEnum import AUTYPE, DATA_SRC
+from Common.CEnum import AUTYPE, DATA_FIELD, DATA_SRC
 from Common.ChanException import CChanException, ErrCode
 from Common.ModelUniverse import (
     EQUITY_UNIVERSE,
@@ -63,9 +63,11 @@ from Debug.strategy_demo8 import (
     latest_previous_bsp,
 )
 from Debug.bsp_point_in_time_label import (
+    sample_key,
     target_bsp_by_key,
 )
 from KLine.KLine_List import CKLine_List
+from KLine.KLine_Unit import CKLine_Unit
 
 
 DEFAULT_DB_PATH = ROOT_DIR / "chan.db"
@@ -450,6 +452,7 @@ def score_candidate_row(
     parent_context_by_date: Dict[str, Dict[str, float]],
     child_level_chan,
     decision_time: Optional[str],
+    scan_time: Optional[str] = None,
     min_prob: float,
     thresholds: List[float],
     model,
@@ -463,6 +466,10 @@ def score_candidate_row(
     pos = pos_by_idx.get(int(entry_klu.idx))
     if pos is None:
         return None
+
+    bi_end_time = ctime_to_str(entry_klu.time)
+    first_confirmed_time = decision_time or bi_end_time
+    resolved_scan_time = scan_time or (ctime_to_str(final_klus[-1].time) if final_klus else first_confirmed_time)
 
     entry_date = ctime_to_date_str(entry_klu.time)
     parent_pos = bisect_left(parent_dates, entry_date) - 1
@@ -478,7 +485,7 @@ def score_candidate_row(
         child_level_chan,
         level_chan=level_chan,
         code=code,
-        decision_time=decision_time or ctime_to_str(entry_klu.time),
+        decision_time=first_confirmed_time,
     )
     probability = predict_probability(model, feature_meta, feature)
     quality_probability: Optional[float] = None
@@ -511,9 +518,12 @@ def score_candidate_row(
         "target_bsp_types": ",".join(config.target_bsp_types),
         "code": code,
         "signal_side": signal_side,
-        "open_time": ctime_to_str(entry_klu.time),
-        "signal_time": ctime_to_str(entry_klu.time),
-        "decision_time": decision_time,
+        "open_time": bi_end_time,
+        "bi_end_time": bi_end_time,
+        "signal_time": bi_end_time,
+        "first_confirmed_time": first_confirmed_time,
+        "decision_time": first_confirmed_time,
+        "scan_time": resolved_scan_time,
         "bi_idx": int(bi.idx),
         "klu_idx": int(entry_klu.idx),
         "price": float(entry_klu.close),
@@ -529,6 +539,107 @@ def score_candidate_row(
     row.update(threshold_hit_fields(probability, thresholds))
     row.update(feature_snapshot)
     return row
+
+
+def _resolve_first_confirmed_times(
+    *,
+    code: str,
+    final_klus: List[CKLine_Unit],
+    pos_by_idx: Dict[int, int],
+    base_bs_type: str,
+    group_specs: Sequence[Tuple[BspProbabilityScanConfig, List[Tuple[str, object, object]]]],
+) -> Dict[Tuple[str, Tuple[str, str, str, str, str]], str]:
+    """Resolve the exact earliest 30M bar when each candidate BSP became visible in step replay.
+
+    Feeds fresh lightweight copies of `final_klus` into an isolated `CKLine_List` without
+    re-reading SQLite, only invoking `cal_seg_and_zs()` from the earliest candidate's bi-end bar
+    onward and stopping early as soon as all candidate keys are resolved.
+    """
+    pending_by_group: Dict[str, Tuple[BspProbabilityScanConfig, set[Tuple[str, str, str, str, str]]]] = {}
+    earliest_pos: Optional[int] = None
+    for config, candidates in group_specs:
+        keys: set[Tuple[str, str, str, str, str]] = set()
+        for signal_side, bi, _bsp in candidates:
+            key = sample_key(code, signal_side, bi)
+            keys.add(key)
+            end_pos = pos_by_idx.get(int(bi.get_end_klu().idx))
+            if end_pos is not None and (earliest_pos is None or end_pos < earliest_pos):
+                earliest_pos = end_pos
+        if keys:
+            pending_by_group[config.target_group] = (config, keys)
+
+    if not pending_by_group or earliest_pos is None or not final_klus:
+        return {}
+
+    replay_conf = make_chan_config(base_bs_type, trigger_step=False)
+    replay_kl_list = CKLine_List(MODEL_KL_TYPE, conf=replay_conf)
+    resolved: Dict[Tuple[str, Tuple[str, str, str, str, str]], str] = {}
+    remaining_total = sum(len(keys) for _, keys in pending_by_group.values())
+
+    for pos, klu in enumerate(final_klus):
+        kl_dict = {
+            DATA_FIELD.FIELD_TIME: klu.time,
+            DATA_FIELD.FIELD_OPEN: klu.open,
+            DATA_FIELD.FIELD_HIGH: klu.high,
+            DATA_FIELD.FIELD_LOW: klu.low,
+            DATA_FIELD.FIELD_CLOSE: klu.close,
+        }
+        if getattr(klu, "trade_info", None) is not None and getattr(klu.trade_info, "metric", None):
+            kl_dict.update(klu.trade_info.metric)
+        fresh_klu = CKLine_Unit(kl_dict)
+        fresh_klu.set_idx(pos)
+        replay_kl_list.add_single_klu(fresh_klu)
+
+        if pos < earliest_pos:
+            continue
+
+        replay_kl_list.cal_seg_and_zs()
+        cur_time_str = ctime_to_str(klu.time)
+        bsp_cache: Dict[str, List] = {}
+
+        for grp_name, (config, pending_keys) in pending_by_group.items():
+            if not pending_keys:
+                continue
+            sides_needed = {k[1] for k in pending_keys}
+            if config.label_task == "stability":
+                sorted_bsps = bsp_cache.get(config.main_bs_type)
+                if sorted_bsps is None:
+                    bsp_lst = _compute_bsp_list_for_bs_type(
+                        replay_kl_list, config.main_bs_type, base_bs_type
+                    )
+                    sorted_bsps = bsp_lst.getSortedBspList()
+                    bsp_cache[config.main_bs_type] = sorted_bsps
+                for side in sides_needed:
+                    found_map = target_bsp_by_key(
+                        code=code,
+                        signal_side=side,
+                        sorted_bsp_list=sorted_bsps,
+                        target_is_buy=(side == "buy"),
+                        target_bsp_types=set(config.target_bsp_types),
+                    )
+                    matched = [k for k in pending_keys if k[1] == side and k in found_map]
+                    for k in matched:
+                        resolved[(grp_name, k)] = cur_time_str
+                        pending_keys.remove(k)
+                        remaining_total -= 1
+            elif config.label_task == "recognition":
+                for side in sides_needed:
+                    target_is_buy = side == "buy"
+                    sure_keys = {
+                        sample_key(code, side, bi)
+                        for bi in replay_kl_list.bi_list
+                        if bi.is_sure and bi_matches_signal_side(bi, target_is_buy)
+                    }
+                    matched = [k for k in pending_keys if k[1] == side and k in sure_keys]
+                    for k in matched:
+                        resolved[(grp_name, k)] = cur_time_str
+                        pending_keys.remove(k)
+                        remaining_total -= 1
+
+        if remaining_total <= 0:
+            break
+
+    return resolved
 
 
 def score_chan_candidates(
@@ -548,7 +659,7 @@ def score_chan_candidates(
     level_chan = chan[MODEL_LV_IDX]
     child_level_chan = chan[CHILD_LV_IDX]
     final_klus = list(level_chan.klu_iter())
-    decision_time = None
+    scan_time_str = ctime_to_str(final_klus[-1].time) if final_klus else None
     pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
     sorted_bsp_list = level_chan.bs_point_lst.getSortedBspList()
     recent_min_klu_idx = None
@@ -556,60 +667,52 @@ def score_chan_candidates(
         recent_min_klu_idx = int(final_klus[max(0, len(final_klus) - recent_bars)].idx)
 
     quality_bundles = quality_bundles or {}
+    group_candidates = _collect_group_candidates(
+        config=config,
+        code=code,
+        level_chan=level_chan,
+        sorted_bsp_list=sorted_bsp_list,
+        signal_sides=signal_sides,
+        recent_min_klu_idx=recent_min_klu_idx,
+    )
+    first_confirmed_map = _resolve_first_confirmed_times(
+        code=code,
+        final_klus=final_klus,
+        pos_by_idx=pos_by_idx,
+        base_bs_type=config.main_bs_type,
+        group_specs=[(config, group_candidates)],
+    ) if group_candidates else {}
+
     rows: List[Dict] = []
-    for signal_side in signal_sides:
-        target_is_buy = signal_side == "buy"
+    for signal_side, bi, bsp in group_candidates:
         model, feature_meta, model_dir = model_bundles[signal_side]
         quality_bundle = quality_bundles.get(signal_side)
-        if config.label_task == "stability":
-            bsps = target_bsp_by_key(
-                code=code,
-                signal_side=signal_side,
-                sorted_bsp_list=sorted_bsp_list,
-                target_is_buy=target_is_buy,
-                target_bsp_types=set(config.target_bsp_types),
-            )
-            candidates = [
-                (bsp.bi, bsp)
-                for bsp in sorted(bsps.values(), key=lambda item: int(item.bi.idx))
-            ]
-        elif config.label_task == "recognition":
-            candidates = [
-                (bi, None)
-                for bi in level_chan.bi_list
-                if bi.is_sure and bi_matches_signal_side(bi, target_is_buy)
-            ]
-        else:
-            raise ValueError(f"不支持的 label_task: {config.label_task}")
-
-        for bi, bsp in candidates:
-            entry_klu = bi.get_end_klu()
-            if recent_min_klu_idx is not None and int(entry_klu.idx) < recent_min_klu_idx:
-                continue
-
-            row = score_candidate_row(
-                config=config,
-                code=code,
-                signal_side=signal_side,
-                bi=bi,
-                bsp=bsp,
-                final_klus=final_klus,
-                pos_by_idx=pos_by_idx,
-                sorted_bsp_list=sorted_bsp_list,
-                parent_dates=parent_dates,
-                parent_context_by_date=parent_context_by_date,
-                child_level_chan=child_level_chan,
-                decision_time=decision_time,
-                min_prob=min_prob,
-                thresholds=thresholds,
-                model=model,
-                feature_meta=feature_meta,
-                model_dir=model_dir,
-                level_chan=level_chan,
-                quality_bundle=quality_bundle,
-            )
-            if row is not None:
-                rows.append(row)
+        cand_key = sample_key(code, signal_side, bi)
+        first_conf_t = first_confirmed_map.get((config.target_group, cand_key))
+        row = score_candidate_row(
+            config=config,
+            code=code,
+            signal_side=signal_side,
+            bi=bi,
+            bsp=bsp,
+            final_klus=final_klus,
+            pos_by_idx=pos_by_idx,
+            sorted_bsp_list=sorted_bsp_list,
+            parent_dates=parent_dates,
+            parent_context_by_date=parent_context_by_date,
+            child_level_chan=child_level_chan,
+            decision_time=first_conf_t,
+            scan_time=scan_time_str,
+            min_prob=min_prob,
+            thresholds=thresholds,
+            model=model,
+            feature_meta=feature_meta,
+            model_dir=model_dir,
+            level_chan=level_chan,
+            quality_bundle=quality_bundle,
+        )
+        if row is not None:
+            rows.append(row)
 
     rows.sort(key=lambda item: (-float(item["probability"]), item["open_time"], item["code"], item["signal_side"]))
     return rows
@@ -785,6 +888,14 @@ def scan_code_multi_configs(
             return code, rows_by_group, None
 
         pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
+        scan_time_str = ctime_to_str(final_klus[-1].time)
+        first_confirmed_map = _resolve_first_confirmed_times(
+            code=code,
+            final_klus=final_klus,
+            pos_by_idx=pos_by_idx,
+            base_bs_type=base_bs_type,
+            group_specs=[(plan[0], plan[6]) for plan in group_plans],
+        )
         parent_dates, parent_context_by_date = build_parent_level_context(
             code, begin_time, end_time, needed_dates=needed_dates
         )
@@ -815,6 +926,8 @@ def scan_code_multi_configs(
             for signal_side, bi, bsp in candidates:
                 model, feature_meta, model_dir = model_bundles[signal_side]
                 quality_bundle = quality_bundles.get(signal_side)
+                cand_key = sample_key(code, signal_side, bi)
+                first_conf_t = first_confirmed_map.get((config.target_group, cand_key))
                 row = score_candidate_row(
                     config=config,
                     code=code,
@@ -827,7 +940,8 @@ def scan_code_multi_configs(
                     parent_dates=parent_dates,
                     parent_context_by_date=parent_context_by_date,
                     child_level_chan=child_level_chan,
-                    decision_time=None,
+                    decision_time=first_conf_t,
+                    scan_time=scan_time_str,
                     min_prob=min_prob,
                     thresholds=thresholds,
                     model=model,
@@ -929,8 +1043,11 @@ def write_csv(path: Path, rows: List[Dict], thresholds: List[float], feature_nam
         "code",
         "signal_side",
         "open_time",
+        "bi_end_time",
         "signal_time",
+        "first_confirmed_time",
         "decision_time",
+        "scan_time",
         "bi_idx",
         "klu_idx",
         "price",
@@ -997,8 +1114,11 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
             code TEXT NOT NULL,
             signal_side TEXT NOT NULL,
             open_time TEXT NOT NULL,
+            bi_end_time TEXT,
             signal_time TEXT,
+            first_confirmed_time TEXT,
             decision_time TEXT,
+            scan_time TEXT,
             bi_idx INTEGER NOT NULL,
             klu_idx INTEGER NOT NULL,
             price REAL NOT NULL,
@@ -1037,8 +1157,14 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
     }
     if "signal_time" not in existing_columns:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN signal_time TEXT")
+    if "bi_end_time" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN bi_end_time TEXT")
+    if "first_confirmed_time" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN first_confirmed_time TEXT")
     if "decision_time" not in existing_columns:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN decision_time TEXT")
+    if "scan_time" not in existing_columns:
+        conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN scan_time TEXT")
     if "quality_probability" not in existing_columns:
         conn.execute("ALTER TABLE bsp_probability_scan_signals ADD COLUMN quality_probability REAL")
     if "composite_score" not in existing_columns:
@@ -1059,6 +1185,14 @@ def init_scan_db(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_decision_time "
         "ON bsp_probability_scan_signals(decision_time)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_first_confirmed_time "
+        "ON bsp_probability_scan_signals(first_confirmed_time)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_scan_time "
+        "ON bsp_probability_scan_signals(scan_time)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_bsp_prob_signals_quality_probability "
@@ -1168,6 +1302,9 @@ def save_scan_to_db(
             q_prob = row.get("quality_probability")
             c_score = row.get("composite_score")
             attrs = row.get("attributions")
+            bi_end_t = row.get("bi_end_time") or row["open_time"]
+            first_conf_t = row.get("first_confirmed_time") or row.get("decision_time") or bi_end_t
+            scan_t = row.get("scan_time") or None
             signal_rows.append((
                 run_id,
                 row["model_name"],
@@ -1176,8 +1313,11 @@ def save_scan_to_db(
                 row["code"],
                 row["signal_side"],
                 row["open_time"],
-                row.get("signal_time") or row["open_time"],
-                row.get("decision_time") or row["open_time"],
+                bi_end_t,
+                row.get("signal_time") or bi_end_t,
+                first_conf_t,
+                first_conf_t,
+                scan_t,
                 int(row["bi_idx"]),
                 int(row["klu_idx"]),
                 float(row["price"]),
@@ -1196,10 +1336,11 @@ def save_scan_to_db(
             """
             INSERT INTO bsp_probability_scan_signals (
                 run_id, model_name, target_group, target_bsp_types, code, signal_side,
-                open_time, signal_time, decision_time, bi_idx, klu_idx, price, probability,
+                open_time, bi_end_time, signal_time, first_confirmed_time, decision_time, scan_time,
+                bi_idx, klu_idx, price, probability,
                 quality_probability, composite_score, attributions_json, top_reasons,
                 hit_min_prob, threshold_hits, feature_snapshot_json, model_dir, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             signal_rows,
         )

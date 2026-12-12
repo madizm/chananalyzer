@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from bisect import bisect_left
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -27,11 +28,14 @@ from Debug.bsp_portfolio_backtest import (
     DEFAULT_DB_PATH,
     BacktestConfig,
     Bar,
+    SignalCandidate,
     _bar_notional_yuan,
     _build_causal_atr_pct_map,
+    _build_causal_bar_notional_map,
     _calc_buy_fee,
     _calc_sell_fee,
     _compute_csi300_ma_gate,
+    _filter_candidates_by_rolling_percentile,
     _is_flat_limit_down,
     _is_flat_limit_up,
     _norm_bar_time,
@@ -236,6 +240,9 @@ def ensure_paper_tables(conn: sqlite3.Connection) -> None:
             signal_side TEXT NOT NULL DEFAULT 'buy',
             signal_run_id INTEGER,
             signal_time TEXT NOT NULL,
+            bi_end_time TEXT,
+            first_confirmed_time TEXT,
+            scan_time TEXT,
             signal_price REAL NOT NULL,
             stability_prob REAL,
             quality_prob REAL,
@@ -345,6 +352,13 @@ def ensure_paper_tables(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    order_cols = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(paper_orders)").fetchall()
+    }
+    for col_name in ("bi_end_time", "first_confirmed_time", "scan_time"):
+        if col_name not in order_cols:
+            conn.execute(f"ALTER TABLE paper_orders ADD COLUMN {col_name} TEXT")
 
 
 def init_default_paper_accounts(
@@ -521,6 +535,43 @@ def _resolve_min_fresh_signal_date(
     return _shift_date(norm_ref, -(n_days - 1))
 
 
+def _lookup_causal_csi_gate(
+    csi_gate: Dict[str, bool],
+    bench_times: Sequence[str],
+    *,
+    before_ts: str,
+) -> bool:
+    """Return CSI300 MA gate using strictly completed benchmark bars (`< before_ts`).
+
+    Used at execution bar open so the execution bar's own future close price is never peeked.
+    """
+    if not csi_gate or not bench_times:
+        return True
+    idx = bisect_left(bench_times, before_ts) - 1
+    if idx < 0:
+        return True
+    return bool(csi_gate.get(bench_times[idx], True))
+
+
+def _scan_signal_select_exprs(conn: sqlite3.Connection) -> Tuple[str, str, str]:
+    sig_cols = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(bsp_probability_scan_signals)").fetchall()
+    }
+    bi_end_expr = (
+        "COALESCE(NULLIF(s.bi_end_time, ''), s.open_time)"
+        if "bi_end_time" in sig_cols
+        else "s.open_time"
+    )
+    first_conf_expr = (
+        "COALESCE(NULLIF(s.first_confirmed_time, ''), NULLIF(s.decision_time, ''), s.open_time)"
+        if "first_confirmed_time" in sig_cols
+        else "COALESCE(NULLIF(s.decision_time, ''), s.open_time)"
+    )
+    scan_time_expr = "NULLIF(s.scan_time, '')" if "scan_time" in sig_cols else "NULL"
+    return bi_end_expr, first_conf_expr, scan_time_expr
+
+
 def _ingest_scan_signals_for_account(
     conn: sqlite3.Connection,
     account: Dict[str, Any],
@@ -534,7 +585,12 @@ def _ingest_scan_signals_for_account(
     latest_bar_time: Optional[str],
     csi_allow_now: bool,
 ) -> Dict[str, int]:
-    """Ingest latest qualifying buy signals from `bsp_probability_scan_runs` as pending orders."""
+    """Ingest latest qualifying buy signals from `bsp_probability_scan_runs` as pending orders.
+
+    Shares the exact causal rolling `percentile_lookback_days` (default 20 trading days)
+    quantile logic (`_filter_candidates_by_rolling_percentile`) with `run_portfolio_backtest`,
+    deduplicating repeated scan sightings by earliest visible record `(target_group, code, bi_end_time)`.
+    """
     has_runs = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bsp_probability_scan_runs'"
     ).fetchone()
@@ -578,74 +634,221 @@ def _ingest_scan_signals_for_account(
     if not target_runs:
         return {"ingested": 0, "skipped_regime": 0, "skipped_stale": 0}
 
-    max_run_id = max(rid for rid, _ in target_runs)
-    sig_rows = []
+    target_run_ids = {rid for rid, _ in target_runs}
+    max_run_id = max(target_run_ids)
+    bi_end_expr, first_conf_expr, scan_time_expr = _scan_signal_select_exprs(conn)
+
+    # Load current target-run buy signals
+    target_sig_rows = []
     for rid, _grp in target_runs:
         rows = conn.execute(
-            """
-            SELECT code, target_group, signal_side, open_time, signal_time, decision_time,
-                   price, probability, quality_probability, composite_score, top_reasons
-            FROM bsp_probability_scan_signals
-            WHERE run_id = ? AND signal_side = 'buy'
+            f"""
+            SELECT s.run_id, s.code, s.target_group, s.signal_side,
+                   {bi_end_expr} AS bi_end_ts,
+                   {first_conf_expr} AS first_conf_ts,
+                   {scan_time_expr} AS scan_ts,
+                   s.price, s.probability, s.quality_probability, s.composite_score, s.top_reasons
+            FROM bsp_probability_scan_signals AS s
+            WHERE s.run_id = ? AND s.signal_side = 'buy'
             """,
             (rid,),
         ).fetchall()
-        for r in rows:
-            sig_rows.append((rid, r))
+        target_sig_rows.extend(rows)
 
-    if not sig_rows:
+    if not target_sig_rows:
         conn.execute(
             "UPDATE paper_accounts SET last_ingested_run_id = ?, updated_at = ? WHERE id = ?",
             (max_run_id, _now_iso(), account["id"]),
         )
         return {"ingested": 0, "skipped_regime": 0, "skipped_stale": 0}
 
-    # Causal T-1 liquidity pool filter on latest date
-    ref_date = _norm_date(latest_bar_time) if latest_bar_time else _norm_date(sig_rows[0][1][3])
-    allowed_liq_codes: Optional[set[str]] = None
-    if cfg.liquidity_top_n is not None and cfg.liquidity_top_n > 0:
-        # Use day after ref_date so ref_date's completed daily turnover is included for tomorrow's plan
-        plan_date = _shift_date(ref_date, 1)
-        liq_uni = CausalLiquidityUniverse.from_db(
-            [plan_date],
-            db_path=db_path,
-            lookback_days=cfg.liquidity_lookback_days,
-        )
-        allowed_liq_codes = liq_uni.top_n_codes(plan_date, int(cfg.liquidity_top_n))
+    ref_date = _norm_date(latest_bar_time) if latest_bar_time else _norm_date(target_sig_rows[0][5] or target_sig_rows[0][4])
+    ref_end_ts = _norm_bar_time(latest_bar_time) if latest_bar_time else f"{ref_date.replace('-', '/')} 23:59"
 
-    # Build pool-filtered candidates and compute within-pool quality percentile cutoff
-    pool_cands: List[Dict[str, Any]] = []
-    for rid, r in sig_rows:
-        code = str(r[0]).strip()
-        if allowed_liq_codes is not None and code not in allowed_liq_codes:
+    # Build trailing historical scan pool for unified causal rolling `percentile_lookback_days` quantile.
+    # Deduplicate repeated scan sightings by earliest visible run per `(target_group, code, bi_end_time)`.
+    needs_rolling_pct = (
+        cfg.quality_top_pct is not None and 0.0 < float(cfg.quality_top_pct) < 1.0
+    ) or any(0.0 < float(v) < 1.0 for v in cfg.quality_top_pct_by_group.values())
+
+    hist_rows = list(target_sig_rows)
+    if needs_rolling_pct:
+        hist_lookback_td = max(int(cfg.percentile_lookback_days), 1) + 5
+        hist_start_date = _resolve_min_fresh_signal_date(
+            conn,
+            ref_date,
+            hist_lookback_td,
+            benchmark_code=cfg.benchmark_code,
+        ) or _shift_date(ref_date, -max(int(cfg.percentile_lookback_days) * 2, 40))
+        hist_start_slash = hist_start_date.replace("-", "/")
+        hist_run_filter = (
+            f"r.id <= ? AND (r.universe = 'equity' OR r.universe IS NULL) "
+            f"AND COALESCE(r.scan_code_count, 0) >= ? AND r.target_group IN ({placeholders})"
+        )
+        hist_params: List[Any] = [max_run_id, min_scan_codes, *allowed_groups, hist_start_slash]
+        if run_id is not None:
+            hist_run_filter = f"(({hist_run_filter}) OR r.id = ?)"
+            hist_params = [max_run_id, min_scan_codes, *allowed_groups, int(run_id), hist_start_slash]
+        hist_rows = conn.execute(
+            f"""
+            SELECT s.run_id, s.code, s.target_group, s.signal_side,
+                   {bi_end_expr} AS bi_end_ts,
+                   {first_conf_expr} AS first_conf_ts,
+                   {scan_time_expr} AS scan_ts,
+                   s.price, s.probability, s.quality_probability, s.composite_score, s.top_reasons
+            FROM bsp_probability_scan_signals AS s
+            JOIN bsp_probability_scan_runs AS r ON r.id = s.run_id
+            WHERE {hist_run_filter}
+              AND s.signal_side = 'buy'
+              AND COALESCE(NULLIF({first_conf_expr}, ''), s.open_time) >= ?
+            ORDER BY s.run_id ASC, s.id ASC
+            """,
+            hist_params,
+        ).fetchall()
+
+    # Deduplicate by `(target_group, code, bi_end_time)` keeping earliest visible snapshot (`first_seen`)
+    # while tracking which dedup keys appeared in the current `target_run_ids`.
+    dedup_records: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    target_record_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for r in hist_rows:
+        rid = int(r[0])
+        code = str(r[1]).strip()
+        grp = str(r[2])
+        side = str(r[3])
+        bi_end_t = _norm_bar_time(r[4])
+        first_conf_t = _norm_bar_time(r[5] or r[4])
+        scan_t = _norm_bar_time(r[6]) if r[6] else None
+        if first_conf_t > ref_end_ts:
             continue
-        q_prob = float(r[8]) if r[8] is not None else None
-        s_prob = float(r[7]) if r[7] is not None else 0.0
-        comp = float(r[9]) if r[9] is not None else (s_prob * q_prob if q_prob is not None else 0.0)
-        sig_time = _norm_bar_time(r[5] or r[4] or r[3])
-        pool_cands.append(
+        q_prob = float(r[9]) if r[9] is not None else None
+        s_prob = float(r[8]) if r[8] is not None else 0.0
+        comp = float(r[10]) if r[10] is not None else (s_prob * q_prob if q_prob is not None else 0.0)
+        rec = {
+            "run_id": rid,
+            "code": code,
+            "target_group": grp,
+            "signal_side": side,
+            "bi_end_time": bi_end_t,
+            "first_confirmed_time": first_conf_t,
+            "scan_time": scan_t,
+            "signal_time": first_conf_t,
+            "signal_price": float(r[7] or 0.0),
+            "stability_prob": s_prob,
+            "quality_prob": q_prob,
+            "composite_score": comp,
+            "top_reasons": str(r[11] or ""),
+        }
+        dkey = (grp, code, bi_end_t)
+        if dkey not in dedup_records:
+            dedup_records[dkey] = rec
+        if rid in target_run_ids:
+            target_record_by_key[dkey] = rec
+
+    # Ensure every target-run row is represented even if hist query missed it due to `min_scan_codes` + explicit `run_id`
+    for r in target_sig_rows:
+        rid = int(r[0])
+        code = str(r[1]).strip()
+        grp = str(r[2])
+        bi_end_t = _norm_bar_time(r[4])
+        first_conf_t = _norm_bar_time(r[5] or r[4])
+        scan_t = _norm_bar_time(r[6]) if r[6] else None
+        q_prob = float(r[9]) if r[9] is not None else None
+        s_prob = float(r[8]) if r[8] is not None else 0.0
+        comp = float(r[10]) if r[10] is not None else (s_prob * q_prob if q_prob is not None else 0.0)
+        dkey = (grp, code, bi_end_t)
+        rec = {
+            "run_id": rid,
+            "code": code,
+            "target_group": grp,
+            "signal_side": str(r[3]),
+            "bi_end_time": bi_end_t,
+            "first_confirmed_time": first_conf_t,
+            "scan_time": scan_t,
+            "signal_time": first_conf_t,
+            "signal_price": float(r[7] or 0.0),
+            "stability_prob": s_prob,
+            "quality_prob": q_prob,
+            "composite_score": comp,
+            "top_reasons": str(r[11] or ""),
+        }
+        if dkey not in dedup_records:
+            dedup_records[dkey] = rec
+        target_record_by_key[dkey] = rec
+
+    # Causal T-1 liquidity pool filter per signal date (for EOD scans on `ref_date`, use `ref_date + 1`
+    # so completed daily turnover of `ref_date` is available for next-session orders).
+    liq_uni: Optional[CausalLiquidityUniverse] = None
+    if cfg.liquidity_top_n is not None and cfg.liquidity_top_n > 0:
+        liq_query_dates = sorted(
             {
-                "run_id": rid,
-                "code": code,
-                "target_group": str(r[1]),
-                "signal_side": str(r[2]),
-                "signal_time": sig_time,
-                "signal_price": float(r[6] or 0.0),
-                "stability_prob": s_prob,
-                "quality_prob": q_prob,
-                "composite_score": comp,
-                "top_reasons": str(r[10] or ""),
+                _shift_date(_norm_date(rec["scan_time"] or rec["signal_time"]), 1)
+                if rec.get("scan_time")
+                else (
+                    _shift_date(ref_date, 1)
+                    if _norm_date(rec["signal_time"]) == ref_date
+                    else _norm_date(rec["signal_time"])
+                )
+                for rec in dedup_records.values()
             }
         )
+        if liq_query_dates:
+            liq_uni = CausalLiquidityUniverse.from_db(
+                liq_query_dates,
+                db_path=db_path,
+                lookback_days=cfg.liquidity_lookback_days,
+            )
 
-    # Filter by quality_top_pct within FULL pool first (so quantile stays unbiased),
-    # then apply trading-day signal freshness filter before queueing pending orders.
-    qual_vals = [c["quality_prob"] for c in pool_cands if c["quality_prob"] is not None]
-    cutoff = (
-        float(np.quantile(qual_vals, 1.0 - float(cfg.quality_top_pct)))
-        if (cfg.quality_top_pct is not None and 0.0 < float(cfg.quality_top_pct) < 1.0 and qual_vals)
-        else None
+    def _in_liquidity_pool(rec: Dict[str, Any]) -> bool:
+        if liq_uni is None or cfg.liquidity_top_n is None or cfg.liquidity_top_n <= 0:
+            return True
+        if rec.get("scan_time"):
+            q_date = _shift_date(_norm_date(rec["scan_time"]), 1)
+        elif _norm_date(rec["signal_time"]) == ref_date:
+            q_date = _shift_date(ref_date, 1)
+        else:
+            q_date = _norm_date(rec["signal_time"])
+        allowed_codes = liq_uni.top_n_codes(q_date, int(cfg.liquidity_top_n))
+        return (not allowed_codes) or (rec["code"] in allowed_codes)
+
+    # Convert pool-eligible deduplicated history into `SignalCandidate` objects and run the exact
+    # shared causal rolling percentile filter from `Debug.bsp_portfolio_backtest`.
+    hist_candidates: List[SignalCandidate] = []
+    cand_to_dkey: Dict[Tuple[str, str, str, str], Tuple[str, str, str]] = {}
+    for dkey, rec in dedup_records.items():
+        if not _in_liquidity_pool(rec):
+            continue
+        if rec["quality_prob"] is None and needs_rolling_pct:
+            continue
+        qp = float(rec["quality_prob"]) if rec["quality_prob"] is not None else 0.0
+        sp = float(rec["stability_prob"])
+        cand = SignalCandidate(
+            code=rec["code"],
+            group=rec["target_group"],
+            signal_side=rec["signal_side"],
+            signal_time=rec["first_confirmed_time"],
+            signal_date=_norm_date(rec["first_confirmed_time"]),
+            entry_price=rec["signal_price"],
+            stability_prob=sp,
+            quality_prob=qp,
+            composite_score=float(rec["composite_score"]),
+            bi_end_time=rec["bi_end_time"],
+            first_confirmed_time=rec["first_confirmed_time"],
+            scan_time=rec["scan_time"],
+        )
+        hist_candidates.append(cand)
+        cand_to_dkey[(cand.group, cand.code, cand.signal_time, cand.bi_end_time or "")] = dkey
+
+    kept_cands, _blocked_pct = _filter_candidates_by_rolling_percentile(
+        hist_candidates,
+        cfg,
+        start_bound=None,
+        end_bound=ref_end_ts,
     )
+    kept_dkeys = {
+        cand_to_dkey[(c.group, c.code, c.signal_time, c.bi_end_time or "")]
+        for c in kept_cands
+    }
+
     min_fresh_date = _resolve_min_fresh_signal_date(
         conn,
         ref_date,
@@ -655,19 +858,27 @@ def _ingest_scan_signals_for_account(
 
     selected: List[Dict[str, Any]] = []
     skipped_stale = 0
-    for c in pool_cands:
-        qp = c["quality_prob"]
-        sp = c["stability_prob"]
+    for dkey, rec in target_record_by_key.items():
+        if not _in_liquidity_pool(rec):
+            continue
+        if needs_rolling_pct and dkey not in kept_dkeys:
+            continue
+        qp = rec["quality_prob"]
+        sp = rec["stability_prob"]
         if sp < cfg.min_stability:
             continue
         if cfg.min_quality > 0.0 and (qp is None or qp < cfg.min_quality):
             continue
-        if cutoff is not None and (qp is None or qp < cutoff - 1e-12):
-            continue
-        if min_fresh_date is not None and _norm_date(c["signal_time"]) < min_fresh_date:
+        if min_fresh_date is not None and _norm_date(rec["first_confirmed_time"]) < min_fresh_date:
             skipped_stale += 1
             continue
-        selected.append(c)
+        # Preserve earliest `first_confirmed_time` and earliest `scan_time` for stable order identity
+        base_rec = dedup_records.get(dkey, rec)
+        merged_rec = dict(rec)
+        merged_rec["first_confirmed_time"] = base_rec["first_confirmed_time"]
+        merged_rec["signal_time"] = base_rec["first_confirmed_time"]
+        merged_rec["scan_time"] = rec["scan_time"] or base_rec["scan_time"]
+        selected.append(merged_rec)
 
     selected.sort(
         key=lambda c: (
@@ -746,11 +957,12 @@ def _ingest_scan_signals_for_account(
             """
             INSERT OR IGNORE INTO paper_orders (
                 account_id, code, name, industry, target_group, signal_side,
-                signal_run_id, signal_time, signal_price,
+                signal_run_id, signal_time, bi_end_time, first_confirmed_time, scan_time,
+                signal_price,
                 stability_prob, quality_prob, composite_score,
                 atr_14_pct, target_weight, target_shares, top_reasons,
                 status, reject_reason, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account["id"],
@@ -761,6 +973,9 @@ def _ingest_scan_signals_for_account(
                 c["signal_side"],
                 c["run_id"],
                 c["signal_time"],
+                c.get("bi_end_time"),
+                c.get("first_confirmed_time"),
+                c.get("scan_time"),
                 sig_px,
                 c["stability_prob"],
                 c["quality_prob"],
@@ -812,16 +1027,21 @@ def _audit_signal_drift(conn: sqlite3.Connection, account_id: str, latest_bar_ti
     if not latest_runs:
         return 0
 
-    # Build lookup of (target_group, code, open_time) in latest scan runs
+    # Build lookup of (target_group, code, time) in latest scan runs (match both first_confirmed_time & open_time)
+    bi_end_expr, first_conf_expr, _ = _scan_signal_select_exprs(conn)
     retained_keys: set[Tuple[str, str, str]] = set()
     for grp, rid in latest_runs.items():
         if rid is None:
             continue
-        for c, ot, st in conn.execute(
-            "SELECT code, open_time, signal_time FROM bsp_probability_scan_signals WHERE run_id = ? AND signal_side = 'buy'",
+        for c, ot, ft in conn.execute(
+            f"SELECT s.code, {bi_end_expr}, {first_conf_expr} FROM bsp_probability_scan_signals AS s WHERE s.run_id = ? AND s.signal_side = 'buy'",
             (int(rid),),
         ).fetchall():
-            retained_keys.add((str(grp), str(c).strip(), _norm_bar_time(st or ot)))
+            cs = str(c).strip()
+            if ot:
+                retained_keys.add((str(grp), cs, _norm_bar_time(ot)))
+            if ft:
+                retained_keys.add((str(grp), cs, _norm_bar_time(ft)))
 
     updated = 0
     for table in ("paper_positions", "paper_trades"):
@@ -909,13 +1129,21 @@ def step_paper_account(
             bench_bars = load_bars_from_db(
                 [cfg.benchmark_code], start_date=_shift_date(start_anchor, -20), end_date=load_end, kl_type="30M", db_path=db_path
             ).get(cfg.benchmark_code, [])
+            if latest_db_bar:
+                bench_bars = [b for b in bench_bars if b.time <= latest_db_bar]
 
         bar_map_by_code = {c: {b.time: b for b in blist} for c, blist in bars_by_code.items()}
         bench_map = {b.time: b for b in bench_bars}
+        bench_times = [b.time for b in bench_bars]
         csi_gate = _compute_csi300_ma_gate(bench_bars, cfg.regime_ma_bars) if cfg.regime_mode == "csi300_ma" else {}
         atr_pct_map = (
             _build_causal_atr_pct_map(bars_by_code, atr_period=cfg.atr_period)
             if cfg.position_sizing_mode == "atr_inverse"
+            else {}
+        )
+        causal_notional_map = (
+            _build_causal_bar_notional_map(bars_by_code)
+            if cfg.max_bar_participation_pct > 0
             else {}
         )
 
@@ -952,140 +1180,100 @@ def step_paper_account(
         rejected_count = 0
         now = _now_iso()
 
+        def _close_paper_pos(pos: Dict[str, Any], exit_price: float, exit_time: str, exit_reason: str) -> None:
+            nonlocal cash, exits_count
+            fill_exit = max(exit_price * (1.0 - slip), 1e-4)
+            gross_proc = float(pos["shares"]) * fill_exit
+            sell_fee = _calc_sell_fee(gross_proc, cfg)
+            net_proc = gross_proc - sell_fee
+            cash += net_proc
+            total_fees = float(pos["entry_fee"]) + sell_fee
+            gross_pnl = gross_proc - float(pos["shares"]) * float(pos["entry_price"])
+            net_pnl = net_proc - float(pos["entry_cost"])
+            gross_ret = (fill_exit - float(pos["entry_price"])) / max(float(pos["entry_price"]), 1e-8)
+            net_ret = net_pnl / max(float(pos["entry_cost"]), 1e-8)
+            entry_slip_bps = (
+                ((float(pos["entry_price"]) - float(pos["signal_price"])) / float(pos["signal_price"])) * 10_000.0
+                if float(pos["signal_price"] or 0.0) > 0
+                else None
+            )
+            conn.execute(
+                "UPDATE paper_positions SET status = 'closed', last_price = ?, bars_held = ?, updated_at = ? WHERE id = ?",
+                (fill_exit, int(pos["bars_held"]), now, int(pos["id"])),
+            )
+            conn.execute(
+                """
+                INSERT INTO paper_trades (
+                    account_id, position_id, order_id, code, name, industry, target_group,
+                    signal_time, signal_price, entry_time, exit_time,
+                    entry_price, exit_price, shares, gross_pnl, fees, net_pnl,
+                    gross_return, net_return, holding_bars,
+                    stability_prob, quality_prob, composite_score,
+                    entry_atr_pct, position_weight, slippage_bps,
+                    exit_reason, signal_retained, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    account_id,
+                    int(pos["id"]),
+                    pos.get("order_id"),
+                    pos["code"],
+                    pos.get("name", ""),
+                    pos.get("industry", ""),
+                    pos["target_group"],
+                    pos["signal_time"],
+                    pos["signal_price"],
+                    pos["entry_time"],
+                    exit_time,
+                    float(pos["entry_price"]),
+                    fill_exit,
+                    float(pos["shares"]),
+                    gross_pnl,
+                    total_fees,
+                    net_pnl,
+                    gross_ret,
+                    net_ret,
+                    int(pos["bars_held"]),
+                    pos.get("stability_prob"),
+                    pos.get("quality_prob"),
+                    pos.get("composite_score"),
+                    pos.get("entry_atr_pct"),
+                    pos.get("position_weight"),
+                    entry_slip_bps,
+                    exit_reason,
+                    pos.get("signal_retained"),
+                    now,
+                ),
+            )
+            exits_count += 1
+
         for idx_t, ts in enumerate(timeline):
             cur_date = _norm_date(ts)
-            b_bar = bench_map.get(ts)
-            if b_bar is not None and b_bar.close > 0:
-                if bench_base_close is None:
-                    bench_base_close = float(b_bar.close)
-                last_bench_close = float(b_bar.close)
 
-            # Update marks
+            # =================================================================
+            # PHASE 1: BAR OPEN (strictly open prices, pre-bar slots & cash)
+            # =================================================================
             for pos in open_positions:
                 bar = bar_map_by_code.get(pos["code"], {}).get(ts)
-                if bar is not None and bar.close > 0:
-                    pos["last_price"] = float(bar.close)
+                if bar is not None and bar.open > 0:
+                    pos["last_price"] = float(bar.open)
 
-            # 1. Process exits on open positions (for auto accounts; manual accounts mark-to-market only)
-            still_open: List[Dict[str, Any]] = []
-            for pos in open_positions:
-                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
-                if bar is None:
-                    still_open.append(pos)
-                    continue
+            pre_bar_positions: List[Dict[str, Any]] = list(open_positions)
 
-                pos["bars_held"] = int(pos["bars_held"]) + 1
-                exit_price: Optional[float] = None
-                exit_reason: Optional[str] = None
-
-                if mode == "auto":
-                    t1_ok = (not cfg.enforce_t1) or (cur_date > str(pos["entry_date"]))
-                    limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
-                    tp_price = float(pos["tp_price"])
-                    sl_price = float(pos["sl_price"])
-
-                    if t1_ok and not limit_down:
-                        if bar.open <= sl_price:
-                            exit_price, exit_reason = float(bar.open), "stop_loss_gap"
-                        elif bar.low <= sl_price:
-                            exit_price, exit_reason = float(sl_price), "stop_loss"
-                        elif cfg.trailing_stop is not None and float(pos["high_watermark"]) >= float(pos["entry_price"]) * (1.0 + cfg.trailing_activate):
-                            trail_px = float(pos["high_watermark"]) * (1.0 - cfg.trailing_stop)
-                            if bar.open <= trail_px:
-                                exit_price, exit_reason = float(bar.open), "trailing_stop"
-                            elif bar.low <= trail_px:
-                                exit_price, exit_reason = float(trail_px), "trailing_stop"
-                        if exit_reason is None:
-                            if bar.open >= tp_price:
-                                exit_price, exit_reason = float(bar.open), "take_profit_gap"
-                            elif bar.high >= tp_price:
-                                exit_price, exit_reason = float(tp_price), "take_profit"
-                            elif cfg.horizon_bars > 0 and int(pos["bars_held"]) >= int(cfg.horizon_bars):
-                                exit_price, exit_reason = float(bar.close), "horizon_timeout"
-
-                if exit_reason is not None and exit_price is not None:
-                    fill_exit = max(exit_price * (1.0 - slip), 1e-4)
-                    gross_proc = float(pos["shares"]) * fill_exit
-                    sell_fee = _calc_sell_fee(gross_proc, cfg)
-                    net_proc = gross_proc - sell_fee
-                    cash += net_proc
-                    total_fees = float(pos["entry_fee"]) + sell_fee
-                    gross_pnl = gross_proc - float(pos["shares"]) * float(pos["entry_price"])
-                    net_pnl = net_proc - float(pos["entry_cost"])
-                    gross_ret = (fill_exit - float(pos["entry_price"])) / max(float(pos["entry_price"]), 1e-8)
-                    net_ret = net_pnl / max(float(pos["entry_cost"]), 1e-8)
-                    entry_slip_bps = (
-                        ((float(pos["entry_price"]) - float(pos["signal_price"])) / float(pos["signal_price"])) * 10_000.0
-                        if float(pos["signal_price"] or 0.0) > 0
-                        else None
-                    )
-                    conn.execute(
-                        "UPDATE paper_positions SET status = 'closed', last_price = ?, bars_held = ?, updated_at = ? WHERE id = ?",
-                        (fill_exit, int(pos["bars_held"]), now, int(pos["id"])),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO paper_trades (
-                            account_id, position_id, order_id, code, name, industry, target_group,
-                            signal_time, signal_price, entry_time, exit_time,
-                            entry_price, exit_price, shares, gross_pnl, fees, net_pnl,
-                            gross_return, net_return, holding_bars,
-                            stability_prob, quality_prob, composite_score,
-                            entry_atr_pct, position_weight, slippage_bps,
-                            exit_reason, signal_retained, created_at
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                        """,
-                        (
-                            account_id,
-                            int(pos["id"]),
-                            pos.get("order_id"),
-                            pos["code"],
-                            pos.get("name", ""),
-                            pos.get("industry", ""),
-                            pos["target_group"],
-                            pos["signal_time"],
-                            pos["signal_price"],
-                            pos["entry_time"],
-                            ts,
-                            float(pos["entry_price"]),
-                            fill_exit,
-                            float(pos["shares"]),
-                            gross_pnl,
-                            total_fees,
-                            net_pnl,
-                            gross_ret,
-                            net_ret,
-                            int(pos["bars_held"]),
-                            pos.get("stability_prob"),
-                            pos.get("quality_prob"),
-                            pos.get("composite_score"),
-                            pos.get("entry_atr_pct"),
-                            pos.get("position_weight"),
-                            entry_slip_bps,
-                            exit_reason,
-                            pos.get("signal_retained"),
-                            now,
-                        ),
-                    )
-                    exits_count += 1
-                else:
-                    pos["high_watermark"] = max(float(pos["high_watermark"]), float(bar.high))
-                    still_open.append(pos)
-            open_positions = still_open
-
-            # 2. Fill pending orders strictly on bars AFTER signal_time (auto mode only)
+            # 1a. Fill pending orders strictly AFTER max(signal_time, scan_time) using pre-bar slots/cash
             if mode == "auto" and pending_orders:
                 next_pending: List[Dict[str, Any]] = []
                 for order in pending_orders:
                     sig_t = _norm_bar_time(order["signal_time"])
-                    if ts <= sig_t:
+                    scan_t = _norm_bar_time(order.get("scan_time") or "")
+                    exec_after = max(sig_t, scan_t) if scan_t else sig_t
+                    if ts <= exec_after:
                         next_pending.append(order)
                         continue
                     code = str(order["code"])
                     bar = bar_map_by_code.get(code, {}).get(ts)
                     if bar is None or bar.open <= 0 or bar.close <= 0:
-                        # Keep pending only on same/next day; expire if stale (>3 days)
-                        if cur_date > _shift_date(sig_t, 3):
+                        if cur_date > _shift_date(exec_after, 3):
                             conn.execute(
                                 "UPDATE paper_orders SET status = 'expired', reject_reason = '停牌或无行情超时', updated_at = ? WHERE id = ?",
                                 (now, int(order["id"])),
@@ -1095,10 +1283,10 @@ def step_paper_account(
                             next_pending.append(order)
                         continue
 
-                    # Regime check at execution bar
-                    if csi_gate and not csi_gate.get(ts, True):
+                    # Strictly causal regime check: ONLY completed benchmark bars strictly `< ts`
+                    if csi_gate and not _lookup_causal_csi_gate(csi_gate, bench_times, before_ts=ts):
                         conn.execute(
-                            "UPDATE paper_orders SET status = 'rejected_regime', reject_reason = '执行时沪深300低于30M MA40', updated_at = ? WHERE id = ?",
+                            "UPDATE paper_orders SET status = 'rejected_regime', reject_reason = '执行前沪深300低于30M MA40', updated_at = ? WHERE id = ?",
                             (now, int(order["id"])),
                         )
                         rejected_count += 1
@@ -1180,10 +1368,17 @@ def step_paper_account(
                         target_budget = min(target_budget, rem_ind)
 
                     if cfg.max_bar_participation_pct > 0:
-                        bar_yuan = _bar_notional_yuan(bar)
+                        bar_yuan = float(causal_notional_map.get(code, {}).get(ts, 0.0))
                         if bar_yuan > 0:
                             cap_budget = bar_yuan * float(cfg.max_bar_participation_pct)
                             if cap_budget < target_budget:
+                                if cap_budget < fill_price * max(1, cfg.lot_size):
+                                    conn.execute(
+                                        "UPDATE paper_orders SET status = 'rejected_liquidity', reject_reason = '历史成交额参与率不足1手', updated_at = ? WHERE id = ?",
+                                        (now, int(order["id"])),
+                                    )
+                                    rejected_count += 1
+                                    continue
                                 target_budget = cap_budget
 
                     est_fee_rate = cfg.commission_rate + cfg.transfer_fee_rate + 1e-6
@@ -1258,8 +1453,8 @@ def step_paper_account(
                             order.get("composite_score"),
                             entry_atr_pct,
                             actual_wt,
-                            float(bar.high),
-                            float(bar.close),
+                            float(bar.open),
+                            float(bar.open),
                             0,
                             tp_price,
                             sl_price,
@@ -1288,8 +1483,8 @@ def step_paper_account(
                             "composite_score": order.get("composite_score"),
                             "entry_atr_pct": entry_atr_pct,
                             "position_weight": actual_wt,
-                            "high_watermark": float(bar.high),
-                            "last_price": float(bar.close),
+                            "high_watermark": float(bar.open),
+                            "last_price": float(bar.open),
                             "bars_held": 0,
                             "tp_price": tp_price,
                             "sl_price": sl_price,
@@ -1300,7 +1495,117 @@ def step_paper_account(
                     fills_count += 1
                 pending_orders = next_pending
 
-            # 3. End-of-day mark-to-market NAV snapshot
+            opened_at_open: List[Dict[str, Any]] = open_positions[len(pre_bar_positions):]
+
+            # 1b. Process open-price gap exits on pre-existing positions
+            after_open_pre: List[Dict[str, Any]] = []
+            for pos in pre_bar_positions:
+                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
+                if bar is None:
+                    after_open_pre.append(pos)
+                    continue
+                pos["bars_held"] = int(pos["bars_held"]) + 1
+                exit_price: Optional[float] = None
+                exit_reason: Optional[str] = None
+                if mode == "auto":
+                    t1_ok = (not cfg.enforce_t1) or (cur_date > str(pos["entry_date"]))
+                    limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
+                    tp_price = float(pos["tp_price"])
+                    sl_price = float(pos["sl_price"])
+                    if t1_ok and not limit_down:
+                        if bar.open <= sl_price:
+                            exit_price, exit_reason = float(bar.open), "stop_loss_gap"
+                        elif (
+                            cfg.trailing_stop is not None
+                            and float(pos["high_watermark"]) >= float(pos["entry_price"]) * (1.0 + cfg.trailing_activate)
+                            and bar.open <= float(pos["high_watermark"]) * (1.0 - cfg.trailing_stop)
+                        ):
+                            exit_price, exit_reason = float(bar.open), "trailing_stop"
+                        elif bar.open >= tp_price:
+                            exit_price, exit_reason = float(bar.open), "take_profit_gap"
+                if exit_reason is not None and exit_price is not None:
+                    _close_paper_pos(pos, exit_price, ts, exit_reason)
+                else:
+                    after_open_pre.append(pos)
+
+            # =================================================================
+            # PHASE 2: INTRADAY (high/low SL/trailing/TP exits + HWM update)
+            # =================================================================
+            after_intraday_pre: List[Dict[str, Any]] = []
+            for pos in after_open_pre:
+                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
+                if bar is None:
+                    after_intraday_pre.append(pos)
+                    continue
+                exit_price = None
+                exit_reason = None
+                if mode == "auto":
+                    t1_ok = (not cfg.enforce_t1) or (cur_date > str(pos["entry_date"]))
+                    limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
+                    tp_price = float(pos["tp_price"])
+                    sl_price = float(pos["sl_price"])
+                    if t1_ok and not limit_down:
+                        if bar.low <= sl_price:
+                            exit_price, exit_reason = float(sl_price), "stop_loss"
+                        elif (
+                            cfg.trailing_stop is not None
+                            and float(pos["high_watermark"]) >= float(pos["entry_price"]) * (1.0 + cfg.trailing_activate)
+                            and bar.low <= float(pos["high_watermark"]) * (1.0 - cfg.trailing_stop)
+                        ):
+                            trail_px = float(pos["high_watermark"]) * (1.0 - cfg.trailing_stop)
+                            exit_price, exit_reason = float(trail_px), "trailing_stop"
+                        elif bar.high >= tp_price:
+                            exit_price, exit_reason = float(tp_price), "take_profit"
+                if exit_reason is not None and exit_price is not None:
+                    _close_paper_pos(pos, exit_price, ts, exit_reason)
+                else:
+                    pos["high_watermark"] = max(float(pos["high_watermark"]), float(bar.high))
+                    after_intraday_pre.append(pos)
+
+            for pos in opened_at_open:
+                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
+                if bar is not None and bar.high > 0:
+                    pos["high_watermark"] = max(float(pos["high_watermark"]), float(bar.high))
+
+            # =================================================================
+            # PHASE 3: BAR CLOSE (close marks, timeout exit, EOD NAV snapshot)
+            # =================================================================
+            b_bar = bench_map.get(ts)
+            if b_bar is not None and b_bar.close > 0:
+                if bench_base_close is None:
+                    bench_base_close = float(b_bar.close)
+                last_bench_close = float(b_bar.close)
+
+            for pos in after_intraday_pre:
+                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
+                if bar is not None and bar.close > 0:
+                    pos["last_price"] = float(bar.close)
+            for pos in opened_at_open:
+                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
+                if bar is not None and bar.close > 0:
+                    pos["last_price"] = float(bar.close)
+
+            after_close_pre: List[Dict[str, Any]] = []
+            for pos in after_intraday_pre:
+                bar = bar_map_by_code.get(pos["code"], {}).get(ts)
+                if bar is None:
+                    after_close_pre.append(pos)
+                    continue
+                exit_price = None
+                exit_reason = None
+                if mode == "auto":
+                    t1_ok = (not cfg.enforce_t1) or (cur_date > str(pos["entry_date"]))
+                    limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
+                    if t1_ok and not limit_down and cfg.horizon_bars > 0 and int(pos["bars_held"]) >= int(cfg.horizon_bars):
+                        exit_price, exit_reason = float(bar.close), "horizon_timeout"
+                if exit_reason is not None and exit_price is not None:
+                    _close_paper_pos(pos, exit_price, ts, exit_reason)
+                else:
+                    after_close_pre.append(pos)
+
+            open_positions = after_close_pre + opened_at_open
+
+            # 3b. End-of-day mark-to-market NAV snapshot
             is_day_end = (idx_t == len(timeline) - 1) or (_norm_date(timeline[idx_t + 1]) != cur_date)
             if is_day_end:
                 mv = 0.0

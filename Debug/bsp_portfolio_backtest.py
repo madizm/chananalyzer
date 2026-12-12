@@ -76,12 +76,15 @@ class SignalCandidate:
     code: str
     group: str  # "first" | "second" | "third"
     signal_side: str  # "buy" | "sell"
-    signal_time: str  # normalized "YYYY/MM/DD HH:MM"
+    signal_time: str  # normalized "YYYY/MM/DD HH:MM" (effective decision timestamp)
     signal_date: str  # normalized "YYYY-MM-DD"
     entry_price: float
     stability_prob: float
     quality_prob: float
     composite_score: float
+    bi_end_time: Optional[str] = None
+    first_confirmed_time: Optional[str] = None
+    scan_time: Optional[str] = None
 
 
 @dataclass
@@ -89,7 +92,7 @@ class BacktestConfig:
     initial_capital: float = 1_000_000.0
     max_positions: int = 10
     position_pct: Optional[float] = None  # defaults to 1.0 / max_positions
-    exec_mode: str = "next_open"  # "next_open" | "same_close"
+    exec_mode: str = "next_open"  # "next_open" | "same_close" | "eod_next_open"
     take_profit: float = 0.05
     stop_loss: float = 0.03
     trailing_stop: Optional[float] = None
@@ -219,6 +222,33 @@ def _bar_notional_yuan(bar: Bar) -> float:
     if bar.volume > 0 and bar.close > 0:
         return float(bar.volume) * float(bar.close)
     return 0.0
+
+
+def _build_causal_bar_notional_map(
+    bars_by_code: Dict[str, Sequence[Bar]],
+    *,
+    lookback_bars: int = 8,
+) -> Dict[str, Dict[str, float]]:
+    """Build strictly causal prior-bar average notional (RMB) for open-phase capacity caps.
+
+    At bar `ts`, only strictly earlier completed bars (`< ts`) are averaged so an open-phase
+    buy order never peeks at the execution bar's full 30M volume/turnover.
+    """
+    win = max(1, int(lookback_bars))
+    result: Dict[str, Dict[str, float]] = {}
+    for code, bars in bars_by_code.items():
+        if not bars:
+            continue
+        ordered = sorted(bars, key=lambda b: b.time)
+        hist: deque[float] = deque(maxlen=win)
+        code_map: Dict[str, float] = {}
+        for bar in ordered:
+            code_map[bar.time] = (sum(hist) / float(len(hist))) if hist else 0.0
+            notional = _bar_notional_yuan(bar)
+            if notional > 0.0:
+                hist.append(notional)
+        result[code] = code_map
+    return result
 
 
 def _is_flat_limit_up(bar: Bar, limit_move_pct: float) -> bool:
@@ -620,10 +650,21 @@ def run_portfolio_backtest(
     db_path: Path = DEFAULT_DB_PATH,
     industry_by_code: Optional[Dict[str, str]] = None,
 ) -> BacktestResult:
-    """Execute a chronological, T+1-compliant portfolio simulation over 30M bars."""
+    """Execute a chronological, T+1-compliant portfolio simulation over 30M bars.
+
+    Each 30M bar is strictly decomposed into three causal phases:
+      1. Bar Open: mark open holdings at `bar.open`, fill `next_open` / `eod_next_open`
+         pending buys using only pre-bar cash/slots/industry exposure and causal prior-bar
+         notional estimates, then settle open-gap / pending-open exits on pre-existing holdings.
+      2. Intraday: settle high/low stop-loss, trailing-stop, and take-profit exits on
+         surviving pre-existing holdings (SL strictly before TP), and update HWM.
+      3. Bar Close: mark holdings at `bar.close`, settle horizon-timeout / same-close exits,
+         evaluate new sell/buy signals arriving at bar close, and record EOD NAV.
+    """
     cfg = config or BacktestConfig()
-    if cfg.exec_mode not in {"next_open", "same_close"}:
+    if cfg.exec_mode not in {"next_open", "same_close", "eod_next_open"}:
         raise ValueError(f"不支持的 exec_mode: {cfg.exec_mode}")
+    is_open_entry_mode = cfg.exec_mode in {"next_open", "eod_next_open"}
     if cfg.position_sizing_mode not in {"equal", "atr_inverse"}:
         raise ValueError(f"不支持的 position_sizing_mode: {cfg.position_sizing_mode}")
     if cfg.max_positions <= 0:
@@ -683,18 +724,84 @@ def run_portfolio_backtest(
         if cfg.position_sizing_mode == "atr_inverse"
         else {}
     )
+    causal_notional_map = (
+        _build_causal_bar_notional_map(bars_by_code)
+        if (cfg.max_bar_participation_pct > 0 and is_open_entry_mode)
+        else {}
+    )
+
+    # For `eod_next_open` (18:30 post-market snapshot -> next trading day open), project every
+    # intraday-confirmed signal on trading day D onto day D's closing 30M bar (EOD snapshot),
+    # strictly preventing same-day intraday backfill fills.
+    effective_candidates: Sequence[SignalCandidate] = candidates
+    next_trading_date_by_date: Dict[str, str] = {}
+    if cfg.exec_mode == "eod_next_open":
+        eod_bar_by_date: Dict[str, str] = {}
+        ordered_dates: List[str] = []
+        for ts in timeline:
+            d_str = _norm_date(ts)
+            if d_str not in eod_bar_by_date:
+                ordered_dates.append(d_str)
+            eod_bar_by_date[d_str] = ts
+        for idx_d, d_str in enumerate(ordered_dates):
+            if idx_d + 1 < len(ordered_dates):
+                next_trading_date_by_date[d_str] = ordered_dates[idx_d + 1]
+
+        # Also map warm-up dates prior to `start_bound` using all bar dates so rolling percentile warm-up works
+        all_bar_eod_by_date: Dict[str, str] = dict(eod_bar_by_date)
+        for bars in bars_by_code.values():
+            for bar in bars:
+                prev_eod = all_bar_eod_by_date.get(bar.date)
+                if prev_eod is None or bar.time > prev_eod:
+                    all_bar_eod_by_date[bar.date] = bar.time
+
+        eod_dedup: Dict[Tuple[str, str, str, str], SignalCandidate] = {}
+        for cand in candidates:
+            t_norm = _norm_bar_time(cand.signal_time)
+            c_date = _norm_date(t_norm)
+            eod_ts = all_bar_eod_by_date.get(c_date)
+            if eod_ts is None:
+                continue
+            projected = SignalCandidate(
+                code=cand.code,
+                group=cand.group,
+                signal_side=cand.signal_side,
+                signal_time=eod_ts,
+                signal_date=c_date,
+                entry_price=cand.entry_price,
+                stability_prob=cand.stability_prob,
+                quality_prob=cand.quality_prob,
+                composite_score=cand.composite_score,
+                bi_end_time=cand.bi_end_time,
+                first_confirmed_time=cand.first_confirmed_time or t_norm,
+                scan_time=cand.scan_time or eod_ts,
+            )
+            key = (projected.code, projected.group, projected.signal_side, eod_ts)
+            prev = eod_dedup.get(key)
+            if prev is None or _rank_key(projected, cfg.rank_by) > _rank_key(prev, cfg.rank_by):
+                eod_dedup[key] = projected
+        effective_candidates = sorted(
+            eod_dedup.values(),
+            key=lambda c: (c.signal_time, c.code, c.group, c.signal_side),
+        )
 
     raw_buy_total = 0
     blocked_by_universe_liquidity = 0
     liq_eligible_candidates: List[SignalCandidate] = []
-    for cand in candidates:
+    for cand in effective_candidates:
         t_norm = _norm_bar_time(cand.signal_time)
         in_window = (start_bound is None or t_norm >= start_bound) and (end_bound is None or t_norm <= end_bound)
         if cand.signal_side == "buy":
             if in_window:
                 raw_buy_total += 1
             if liquidity_allowed_by_date:
-                allowed_codes = liquidity_allowed_by_date.get(_norm_date(t_norm))
+                sig_d = _norm_date(t_norm)
+                liq_lookup_d = (
+                    next_trading_date_by_date.get(sig_d, sig_d)
+                    if cfg.exec_mode == "eod_next_open"
+                    else sig_d
+                )
+                allowed_codes = liquidity_allowed_by_date.get(liq_lookup_d)
                 if allowed_codes is not None and cand.code not in allowed_codes:
                     if in_window and cand.group in cfg.allowed_groups:
                         blocked_by_universe_liquidity += 1
@@ -834,7 +941,13 @@ def run_portfolio_backtest(
             target_budget = min(target_budget, rem_ind_budget)
 
         if cfg.max_bar_participation_pct > 0:
-            bar_yuan = _bar_notional_yuan(bar)
+            # Open-phase orders strictly use historical prior-bar average turnover (zero same-bar leakage);
+            # close-phase orders (`same_close`) may use the completed current bar's turnover.
+            bar_yuan = (
+                float(causal_notional_map.get(cand.code, {}).get(exec_time, 0.0))
+                if is_open_exec
+                else _bar_notional_yuan(bar)
+            )
             if bar_yuan > 0:
                 cap_budget = bar_yuan * float(cfg.max_bar_participation_pct)
                 if cap_budget < target_budget:
@@ -868,7 +981,7 @@ def run_portfolio_backtest(
         cash -= total_outlay
         total_fees_paid += fee
         total_buy_notional += gross_cost
-        last_price[cand.code] = float(bar.close)
+        last_price[cand.code] = float(bar.open if is_open_exec else bar.close)
         actual_weight = (gross_cost / cur_equity) if cur_equity > 0 else eff_pos_pct
         positions.append(
             _Position(
@@ -884,7 +997,7 @@ def run_portfolio_backtest(
                 stability_prob=cand.stability_prob,
                 quality_prob=cand.quality_prob,
                 composite_score=cand.composite_score,
-                high_watermark=float(bar.high if is_open_exec else bar.close),
+                high_watermark=float(bar.open if is_open_exec else bar.close),
                 bars_held=0,
                 industry=cand_ind,
                 entry_atr_pct=entry_atr_pct,
@@ -942,24 +1055,31 @@ def run_portfolio_backtest(
     for idx_t, ts in enumerate(timeline):
         cur_date = _norm_date(ts)
 
-        b_bar = bench_map.get(ts)
-        if b_bar is not None and b_bar.close > 0:
-            if bench_base_close is None:
-                bench_base_close = float(b_bar.close)
-            last_bench_close = float(b_bar.close)
-
-        # Update last known prices for open positions first so open sizing uses fresh marks
+        # =====================================================================
+        # PHASE 1: BAR OPEN (strictly open prices, pre-bar slots & pre-bar cash)
+        # =====================================================================
+        # Mark existing holdings at `bar.open` (fallback to prior close) — NEVER `bar.close`.
         for pos in positions:
             bar = bar_map_by_code.get(pos.code, {}).get(ts)
-            if bar is not None and bar.close > 0:
-                last_price[pos.code] = float(bar.close)
+            if bar is not None and bar.open > 0:
+                last_price[pos.code] = float(bar.open)
 
-        # 1. Process exits on bar `ts`
-        remaining_positions: List[_Position] = []
-        for pos in positions:
+        pre_bar_positions: List[_Position] = list(positions)
+
+        # 1a. Execute pending open-entry buy orders BEFORE any same-bar exits can free slots/cash
+        if is_open_entry_mode and pending_buys:
+            for cand in pending_buys:
+                bar = bar_map_by_code.get(cand.code, {}).get(ts)
+                _attempt_open(cand, bar, ts, cur_date, is_open_exec=True)
+            pending_buys = []
+        opened_at_open: List[_Position] = positions[len(pre_bar_positions):]
+
+        # 1b. Process open-price gap / pending-open exits on pre-existing positions
+        after_open_pre: List[_Position] = []
+        for pos in pre_bar_positions:
             bar = bar_map_by_code.get(pos.code, {}).get(ts)
             if bar is None:
-                remaining_positions.append(pos)
+                after_open_pre.append(pos)
                 continue
 
             pos.bars_held += 1
@@ -970,9 +1090,43 @@ def run_portfolio_backtest(
 
             exit_price: Optional[float] = None
             exit_reason: Optional[str] = None
+            if t1_ok and not limit_down:
+                if bar.open <= sl_price:
+                    exit_price, exit_reason = float(bar.open), "stop_loss_gap"
+                elif (
+                    cfg.trailing_stop is not None
+                    and pos.high_watermark >= pos.entry_price * (1.0 + cfg.trailing_activate)
+                    and bar.open <= pos.high_watermark * (1.0 - cfg.trailing_stop)
+                ):
+                    exit_price, exit_reason = float(bar.open), "trailing_stop"
+                elif bar.open >= tp_price:
+                    exit_price, exit_reason = float(bar.open), "take_profit_gap"
+                elif pos.pending_sell_group is not None and is_open_entry_mode:
+                    exit_price, exit_reason = float(bar.open), f"sell_bsp_{pos.pending_sell_group}"
 
+            if exit_reason is not None and exit_price is not None:
+                _close_position(pos, exit_price, ts, exit_reason)
+            else:
+                after_open_pre.append(pos)
+
+        # =====================================================================
+        # PHASE 2: INTRADAY (high/low SL/trailing/TP exits + HWM update)
+        # =====================================================================
+        after_intraday_pre: List[_Position] = []
+        for pos in after_open_pre:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is None:
+                after_intraday_pre.append(pos)
+                continue
+
+            t1_ok = (not cfg.enforce_t1) or (cur_date > pos.entry_date)
+            limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
+            tp_price = pos.entry_price * (1.0 + cfg.take_profit)
+            sl_price = pos.entry_price * (1.0 - cfg.stop_loss)
+
+            exit_price = None
+            exit_reason = None
             if not t1_ok:
-                # Check if barrier would have triggered on entry day for T+1 telemetry
                 if bar.low <= sl_price or bar.high >= tp_price:
                     if not pos.had_t1_block:
                         t1_delayed_exits += 1
@@ -981,42 +1135,73 @@ def run_portfolio_backtest(
                 limit_down_delayed_exits += 1
             else:
                 # Conservative ordering: Stop-Loss checked strictly BEFORE Take-Profit
-                if bar.open <= sl_price:
-                    exit_price, exit_reason = float(bar.open), "stop_loss_gap"
-                elif bar.low <= sl_price:
+                if bar.low <= sl_price:
                     exit_price, exit_reason = float(sl_price), "stop_loss"
-                elif cfg.trailing_stop is not None and pos.high_watermark >= pos.entry_price * (1.0 + cfg.trailing_activate):
+                elif (
+                    cfg.trailing_stop is not None
+                    and pos.high_watermark >= pos.entry_price * (1.0 + cfg.trailing_activate)
+                    and bar.low <= pos.high_watermark * (1.0 - cfg.trailing_stop)
+                ):
                     trail_px = pos.high_watermark * (1.0 - cfg.trailing_stop)
-                    if bar.open <= trail_px:
-                        exit_price, exit_reason = float(bar.open), "trailing_stop"
-                    elif bar.low <= trail_px:
-                        exit_price, exit_reason = float(trail_px), "trailing_stop"
-                if exit_reason is None:
-                    if bar.open >= tp_price:
-                        exit_price, exit_reason = float(bar.open), "take_profit_gap"
-                    elif bar.high >= tp_price:
-                        exit_price, exit_reason = float(tp_price), "take_profit"
-                    elif pos.pending_sell_group is not None:
-                        px = float(bar.open if cfg.exec_mode == "next_open" else bar.close)
-                        exit_price, exit_reason = px, f"sell_bsp_{pos.pending_sell_group}"
-                    elif cfg.horizon_bars > 0 and pos.bars_held >= cfg.horizon_bars:
-                        exit_price, exit_reason = float(bar.close), "horizon_timeout"
+                    exit_price, exit_reason = float(trail_px), "trailing_stop"
+                elif bar.high >= tp_price:
+                    exit_price, exit_reason = float(tp_price), "take_profit"
 
             if exit_reason is not None and exit_price is not None:
                 _close_position(pos, exit_price, ts, exit_reason)
             else:
                 pos.high_watermark = max(pos.high_watermark, float(bar.high))
-                remaining_positions.append(pos)
-        positions = remaining_positions
+                after_intraday_pre.append(pos)
 
-        # 2. Fill pending next_open buy orders queued from previous bar close
-        if cfg.exec_mode == "next_open" and pending_buys:
-            for cand in pending_buys:
-                bar = bar_map_by_code.get(cand.code, {}).get(ts)
-                _attempt_open(cand, bar, ts, cur_date, is_open_exec=True)
-            pending_buys = []
+        # Update intraday HWM for positions bought at this bar's open
+        for pos in opened_at_open:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is not None and bar.high > 0:
+                pos.high_watermark = max(pos.high_watermark, float(bar.high))
 
-        # 3. Evaluate sell BSP triggers arriving at bar `ts` close
+        # =====================================================================
+        # PHASE 3: BAR CLOSE (close marks, timeout exits, close signals, EOD NAV)
+        # =====================================================================
+        b_bar = bench_map.get(ts)
+        if b_bar is not None and b_bar.close > 0:
+            if bench_base_close is None:
+                bench_base_close = float(b_bar.close)
+            last_bench_close = float(b_bar.close)
+
+        # Update close marks for all surviving positions
+        for pos in after_intraday_pre:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is not None and bar.close > 0:
+                last_price[pos.code] = float(bar.close)
+        for pos in opened_at_open:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is not None and bar.close > 0:
+                last_price[pos.code] = float(bar.close)
+
+        # 3a. Close-price exits (same_close pending sell BSP & horizon_timeout)
+        after_close_pre: List[_Position] = []
+        for pos in after_intraday_pre:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is None:
+                after_close_pre.append(pos)
+                continue
+            t1_ok = (not cfg.enforce_t1) or (cur_date > pos.entry_date)
+            limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
+            exit_price = None
+            exit_reason = None
+            if t1_ok and not limit_down:
+                if pos.pending_sell_group is not None and cfg.exec_mode == "same_close":
+                    exit_price, exit_reason = float(bar.close), f"sell_bsp_{pos.pending_sell_group}"
+                elif cfg.horizon_bars > 0 and pos.bars_held >= cfg.horizon_bars:
+                    exit_price, exit_reason = float(bar.close), "horizon_timeout"
+            if exit_reason is not None and exit_price is not None:
+                _close_position(pos, exit_price, ts, exit_reason)
+            else:
+                after_close_pre.append(pos)
+
+        positions = after_close_pre + opened_at_open
+
+        # 3b. Evaluate sell BSP triggers arriving at bar `ts` close
         if cfg.enable_sell_bsp_exit and positions:
             new_remaining: List[_Position] = []
             for pos in positions:
@@ -1036,7 +1221,7 @@ def run_portfolio_backtest(
                 new_remaining.append(pos)
             positions = new_remaining
 
-        # 4. Evaluate new buy BSP signals arriving at bar `ts` close
+        # 3c. Evaluate new buy BSP signals arriving at bar `ts` close
         todays_cands = buy_by_time.get(ts)
         if todays_cands:
             allow_regime = True
@@ -1063,7 +1248,7 @@ def run_portfolio_backtest(
                     seen_q.add(cand.code)
                     pending_buys.append(cand)
 
-        # 5. Daily close mark-to-market snapshot
+        # 3d. Daily close mark-to-market snapshot
         is_day_end = (idx_t == n_bars - 1) or (_norm_date(timeline[idx_t + 1]) != cur_date)
         if is_day_end:
             mv = 0.0
@@ -1461,7 +1646,13 @@ def load_oos_candidates_from_models(
     eff_end_norm = _norm_bar_time(common_end_time) if common_end_time else None
 
     full_df = pd.concat(merged_frames, ignore_index=True)
-    full_df["norm_time"] = full_df["open_time"].map(_norm_bar_time)
+    # Prefer explicit point-in-time `decision_time` (first confirmed 30M bar); fallback to `open_time`.
+    time_series = full_df["decision_time"].where(
+        full_df["decision_time"].notna() & (full_df["decision_time"].astype(str).str.strip() != ""),
+        full_df["open_time"],
+    )
+    full_df["norm_time"] = time_series.map(_norm_bar_time)
+    full_df["norm_bi_end"] = full_df["bi_end_time"].map(_norm_bar_time) if "bi_end_time" in full_df.columns else None
     full_df = full_df[full_df["norm_time"] >= eff_start_norm]
     if eff_end_norm is not None:
         full_df = full_df[full_df["norm_time"] <= eff_end_norm]
@@ -1471,6 +1662,7 @@ def load_oos_candidates_from_models(
     for row in full_df.itertuples(index=False):
         s_prob = float(row.score_s)
         q_prob = float(row.score_q)
+        bi_end = str(row.norm_bi_end) if getattr(row, "norm_bi_end", None) else None
         candidates.append(
             SignalCandidate(
                 code=str(row.code),
@@ -1482,6 +1674,8 @@ def load_oos_candidates_from_models(
                 stability_prob=s_prob,
                 quality_prob=q_prob,
                 composite_score=s_prob * q_prob,
+                bi_end_time=bi_end,
+                first_confirmed_time=str(row.norm_time),
             )
         )
     return candidates, eff_start_norm, eff_end_actual
@@ -1494,6 +1688,7 @@ def load_candidates_from_scan_db(
     run_ids: Optional[Sequence[int]] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
+    time_field: str = "decision",  # "decision" (first_confirmed_time) | "scan" (actual scan_time)
 ) -> Tuple[List[SignalCandidate], Optional[str], Optional[str]]:
     """Load persisted scan signals from `bsp_probability_scan_signals` for portfolio replay."""
     if not Path(db_path).exists():
@@ -1501,6 +1696,21 @@ def load_candidates_from_scan_db(
 
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
+        sig_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(bsp_probability_scan_signals)").fetchall()
+        }
+        bi_end_expr = "COALESCE(NULLIF(s.bi_end_time, ''), s.open_time)" if "bi_end_time" in sig_cols else "s.open_time"
+        first_conf_expr = (
+            "COALESCE(NULLIF(s.first_confirmed_time, ''), NULLIF(s.decision_time, ''), s.open_time)"
+            if "first_confirmed_time" in sig_cols
+            else "COALESCE(NULLIF(s.decision_time, ''), s.open_time)"
+        )
+        scan_time_expr = (
+            "NULLIF(s.scan_time, '')"
+            if "scan_time" in sig_cols
+            else "NULL"
+        )
         if run_ids:
             placeholders = ",".join("?" for _ in run_ids)
             run_filter = f"r.id IN ({placeholders})"
@@ -1512,7 +1722,9 @@ def load_candidates_from_scan_db(
         rows = conn.execute(
             f"""
             SELECT s.code, s.target_group, s.signal_side,
-                   COALESCE(NULLIF(s.decision_time, ''), s.open_time) AS ts,
+                   {bi_end_expr} AS bi_end_ts,
+                   {first_conf_expr} AS first_conf_ts,
+                   {scan_time_expr} AS scan_ts,
                    s.price, s.probability, s.quality_probability, s.composite_score
             FROM bsp_probability_scan_signals AS s
             JOIN bsp_probability_scan_runs AS r ON r.id = s.run_id
@@ -1526,7 +1738,13 @@ def load_candidates_from_scan_db(
     end_norm = _norm_bar_time(end_time) if end_time else None
 
     for r in rows:
-        t_norm = _norm_bar_time(r["ts"])
+        bi_end_norm = _norm_bar_time(r["bi_end_ts"]) if r["bi_end_ts"] else None
+        first_conf_norm = _norm_bar_time(r["first_conf_ts"]) if r["first_conf_ts"] else None
+        scan_norm = _norm_bar_time(r["scan_ts"]) if r["scan_ts"] else None
+        if time_field == "scan":
+            t_norm = scan_norm or first_conf_norm or bi_end_norm or ""
+        else:
+            t_norm = first_conf_norm or bi_end_norm or ""
         if not t_norm:
             continue
         if start_norm is not None and t_norm < start_norm:
@@ -1546,6 +1764,9 @@ def load_candidates_from_scan_db(
             stability_prob=s_prob,
             quality_prob=q_prob,
             composite_score=comp,
+            bi_end_time=bi_end_norm,
+            first_confirmed_time=first_conf_norm,
+            scan_time=scan_norm,
         )
         key = (cand.code, cand.group, cand.signal_side, cand.signal_time)
         prev = dedup.get(key)
