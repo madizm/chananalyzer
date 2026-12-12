@@ -65,6 +65,12 @@
     .composite-score { font-weight: 700; color: #7c3aed; }
     .preset-btn { border-color: #cbd5e1; background: #f8fafc; color: #1e293b; font-weight: 600; }
     .preset-btn:hover { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; }
+    .preset-btn.featured { border-color: #059669; background: #ecfdf5; color: #065f46; }
+    .preset-btn.featured:hover { border-color: #047857; background: #d1fae5; color: #064e3b; }
+    .rank-pill { display: inline-flex; align-items: center; padding: 1px 5px; border-radius: 4px; font-size: 11px; font-weight: 600; margin-left: 4px; font-variant-numeric: tabular-nums; }
+    .rank-pill.top { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+    .rank-pill.liq { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+    .liq-sub { color: #64748b; font-size: 11px; margin-left: 4px; font-variant-numeric: tabular-nums; }
     .attr-cell { max-width: 320px; white-space: normal !important; }
     .attr-tags { display: flex; flex-wrap: wrap; gap: 4px; }
     .attr-tag { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums; }
@@ -109,6 +115,21 @@
       <label>结束 <input name="end_date" type="date" /></label>
       <label>最小稳定 <input name="min_prob" type="number" min="0" max="1" step="0.01" value="0.60" /></label>
       <label>最小质量 <input name="min_quality" type="number" min="0" max="1" step="0.05" value="0.00" /></label>
+      <label>流动性池
+        <select name="liquidity_pool">
+          <option value="all">全部全A</option>
+          <option value="top300">Top300大盘</option>
+          <option value="top800">Top800中大盘</option>
+        </select>
+      </label>
+      <label>质量分位
+        <select name="quality_top_pct">
+          <option value="0">全部</option>
+          <option value="0.05">Top 5%</option>
+          <option value="0.10">Top 10%</option>
+          <option value="0.20">Top 20%</option>
+        </select>
+      </label>
       <label>排序
         <select name="sort_by">
           <option value="probability">稳定概率</option>
@@ -121,6 +142,7 @@
       <input name="score_max" type="hidden" />
       <label>数量 <input name="limit" type="number" min="1" max="1000" step="1" value="200" /></label>
       <button type="submit">刷新</button>
+      <button type="button" class="preset-btn featured" id="preset-top300-first-top5" title="Top300大盘流动性池 + 一买质量截面Top5%（牛熊全周期正收益，推荐配移动止盈）">大盘一买Top5%</button>
       <button type="button" class="preset-btn" id="preset-second-buy" title="二买高稳定(>=85%) + 质量(>=40%)，按综合分排序">二买精选</button>
       <button type="button" class="preset-btn" id="preset-first-quality" title="一买高赔率(质量>=58%)，按盈利质量排序">一买高赔率</button>
       <button type="button" class="preset-btn" id="preset-third-buy" title="三买趋势突破回踩，按综合分排序">三买趋势</button>
@@ -164,6 +186,7 @@
               <th>稳定概率</th>
               <th>盈利质量</th>
               <th>综合分</th>
+              <th>流动性(20D)</th>
               <th>核心归因</th>
               <th>价格</th>
               <th>笔</th>
@@ -179,6 +202,6 @@
       </div>
     </section>
   </main>
-  <script src="/static/signals.js?v=20261212-02"></script>
+  <script src="/static/signals.js?v=20261212-03"></script>
 </body>
 </html>

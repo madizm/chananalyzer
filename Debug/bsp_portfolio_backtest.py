@@ -15,9 +15,10 @@ from __future__ import annotations
 import math
 import sqlite3
 from bisect import bisect_left
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -110,6 +111,15 @@ class BacktestConfig:
     min_stability_by_group: Dict[str, float] = field(default_factory=dict)
     min_quality_by_group: Dict[str, float] = field(default_factory=dict)
     min_composite_by_group: Dict[str, float] = field(default_factory=dict)
+    # Causal rolling cross-sectional percentile filter (strictly <= signal_time, zero look-ahead)
+    quality_top_pct: Optional[float] = None  # e.g. 0.10 keeps top 10% quality_prob in trailing window
+    quality_top_pct_by_group: Dict[str, float] = field(default_factory=dict)
+    percentile_lookback_days: int = 20
+    percentile_min_history: int = 30
+    # Causal rolling liquidity universe filter (strictly < signal_date, T-1 zero look-ahead)
+    liquidity_top_n: Optional[int] = None  # e.g. 300 or 800 most liquid stocks by trailing daily turnover
+    liquidity_lookback_days: int = 20
+    min_avg_daily_amount_yuan: float = 0.0
     allow_pyramid: bool = False
     enable_sell_bsp_exit: bool = False
     sell_exit_groups: Tuple[str, ...] = ("first", "second", "third")
@@ -263,6 +273,175 @@ def _build_bar_map(bars: Sequence[Bar]) -> Dict[str, Bar]:
     return {bar.time: bar for bar in bars}
 
 
+def _build_causal_liquidity_filter(
+    bars_by_code: Dict[str, Sequence[Bar]],
+    timeline: Sequence[str],
+    *,
+    lookback_days: int = 20,
+    top_n: Optional[int] = None,
+    min_avg_daily_amount_yuan: float = 0.0,
+) -> Dict[str, Optional[Set[str]]]:
+    """Build per-date allowed stock sets using strictly T-1 trailing daily turnover (zero look-ahead).
+
+    For each trading date `D`, computes each stock's average daily turnover over the
+    most recent `lookback_days` trading dates strictly before `D` (`d < D`).
+    Returns `{date: set_of_allowed_codes}` (or `None` when no prior trading date exists).
+    """
+    if (top_n is None or top_n <= 0) and min_avg_daily_amount_yuan <= 0.0:
+        return {}
+
+    daily_turnover: Dict[str, Dict[str, float]] = {}
+    for code, bars in bars_by_code.items():
+        for bar in bars:
+            amt = _bar_notional_yuan(bar)
+            if amt <= 0.0:
+                continue
+            day_map = daily_turnover.setdefault(bar.date, {})
+            day_map[code] = day_map.get(code, 0.0) + amt
+
+    all_bar_dates = sorted(daily_turnover.keys())
+    target_dates = sorted({_norm_date(ts) for ts in timeline})
+    if not all_bar_dates or not target_dates:
+        return {}
+
+    win_days = max(1, int(lookback_days))
+    window: deque[Tuple[str, Dict[str, float]]] = deque()
+    sum_by_code: Dict[str, float] = {}
+    cnt_by_code: Dict[str, int] = {}
+
+    bar_ptr = 0
+    n_bar_dates = len(all_bar_dates)
+    allowed_by_date: Dict[str, Optional[Set[str]]] = {}
+
+    for cur_date in target_dates:
+        # Advance strictly past dates < cur_date (T-1 causal boundary)
+        while bar_ptr < n_bar_dates and all_bar_dates[bar_ptr] < cur_date:
+            d = all_bar_dates[bar_ptr]
+            day_map = daily_turnover[d]
+            window.append((d, day_map))
+            for code, amt in day_map.items():
+                sum_by_code[code] = sum_by_code.get(code, 0.0) + amt
+                cnt_by_code[code] = cnt_by_code.get(code, 0) + 1
+            while len(window) > win_days:
+                _, old_map = window.popleft()
+                for code, amt in old_map.items():
+                    new_cnt = cnt_by_code.get(code, 0) - 1
+                    if new_cnt <= 0:
+                        cnt_by_code.pop(code, None)
+                        sum_by_code.pop(code, None)
+                    else:
+                        cnt_by_code[code] = new_cnt
+                        sum_by_code[code] = max(0.0, sum_by_code.get(code, 0.0) - amt)
+            bar_ptr += 1
+
+        if not window:
+            allowed_by_date[cur_date] = None
+            continue
+
+        scored: List[Tuple[float, str]] = []
+        for code, total_amt in sum_by_code.items():
+            cnt = cnt_by_code.get(code, 0)
+            if cnt <= 0:
+                continue
+            avg_amt = total_amt / float(cnt)
+            if avg_amt >= min_avg_daily_amount_yuan:
+                scored.append((avg_amt, code))
+
+        if top_n is not None and top_n > 0 and len(scored) > top_n:
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            scored = scored[:top_n]
+        allowed_by_date[cur_date] = {code for _, code in scored}
+
+    return allowed_by_date
+
+
+def _filter_candidates_by_rolling_percentile(
+    candidates: Sequence[SignalCandidate],
+    cfg: BacktestConfig,
+    *,
+    start_bound: Optional[str],
+    end_bound: Optional[str],
+) -> Tuple[List[SignalCandidate], int]:
+    """Filter buy candidates using a strictly causal rolling quality_prob quantile.
+
+    Evaluates buy candidates of each group chronologically. At timestamp `T`, the
+    rolling reference pool contains all buy signals of the same group from the
+    trailing `percentile_lookback_days` distinct trading days with timestamp `<= T`
+    (zero future bars). Candidates outside `[start_bound, end_bound]` still warm up
+    the trailing history if earlier than `start_bound`, and are excluded from output.
+    """
+    has_pct = (cfg.quality_top_pct is not None and 0.0 < float(cfg.quality_top_pct) < 1.0) or any(
+        0.0 < float(v) < 1.0 for v in cfg.quality_top_pct_by_group.values()
+    )
+    if not has_pct:
+        return list(candidates), 0
+
+    win_days = max(1, int(cfg.percentile_lookback_days))
+    min_hist = max(1, int(cfg.percentile_min_history))
+
+    # Separate sell candidates (pass through untouched) and buy candidates per group
+    kept: List[SignalCandidate] = []
+    buys_by_group: Dict[str, List[Tuple[str, str, SignalCandidate]]] = {}
+    for cand in candidates:
+        if cand.signal_side != "buy":
+            kept.append(cand)
+            continue
+        t_norm = _norm_bar_time(cand.signal_time)
+        if end_bound is not None and t_norm > end_bound:
+            continue
+        buys_by_group.setdefault(cand.group, []).append((t_norm, _norm_date(t_norm), cand))
+
+    blocked_by_percentile = 0
+
+    for grp, items in buys_by_group.items():
+        grp_pct = cfg.quality_top_pct_by_group.get(grp, cfg.quality_top_pct)
+        if grp_pct is None or not (0.0 < float(grp_pct) < 1.0):
+            for _, _, cand in items:
+                kept.append(cand)
+            continue
+
+        top_pct = float(grp_pct)
+        # Group chronologically by exact signal timestamp so same-bar signals share the exact same causal pool
+        by_ts: Dict[str, List[SignalCandidate]] = {}
+        for t_norm, _, cand in items:
+            by_ts.setdefault(t_norm, []).append(cand)
+
+        day_deque: deque[Tuple[str, List[float]]] = deque()
+        total_hist = 0
+
+        for ts in sorted(by_ts.keys()):
+            d_str = _norm_date(ts)
+            bar_cands = by_ts[ts]
+            bar_scores = [float(c.quality_prob) for c in bar_cands]
+
+            if day_deque and day_deque[-1][0] == d_str:
+                day_deque[-1][1].extend(bar_scores)
+            else:
+                day_deque.append((d_str, list(bar_scores)))
+            total_hist += len(bar_scores)
+
+            while len(day_deque) > win_days:
+                _, dropped = day_deque.popleft()
+                total_hist -= len(dropped)
+
+            in_window = (start_bound is None or ts >= start_bound) and (end_bound is None or ts <= end_bound)
+            if not in_window:
+                continue
+
+            if total_hist >= min_hist:
+                pool = [val for _, vals in day_deque for val in vals]
+                cutoff = float(np.quantile(pool, 1.0 - top_pct))
+                for cand in bar_cands:
+                    if float(cand.quality_prob) >= cutoff - 1e-12:
+                        kept.append(cand)
+                    else:
+                        blocked_by_percentile += 1
+            else:
+                kept.extend(bar_cands)
+
+    return kept, blocked_by_percentile
+
+
 def _compute_csi300_ma_gate(
     benchmark_bars: Optional[Sequence[Bar]],
     ma_bars: int,
@@ -373,23 +552,53 @@ def run_portfolio_backtest(
 
     csi_gate = _compute_csi300_ma_gate(benchmark_bars, cfg.regime_ma_bars) if cfg.regime_mode == "csi300_ma" else {}
     breadth_gate = _build_breadth_regime_gate(timeline, cfg, db_path)
+    liquidity_allowed_by_date = _build_causal_liquidity_filter(
+        bars_by_code,
+        timeline,
+        lookback_days=cfg.liquidity_lookback_days,
+        top_n=cfg.liquidity_top_n,
+        min_avg_daily_amount_yuan=cfg.min_avg_daily_amount_yuan,
+    )
+
+    raw_buy_total = 0
+    blocked_by_universe_liquidity = 0
+    liq_eligible_candidates: List[SignalCandidate] = []
+    for cand in candidates:
+        t_norm = _norm_bar_time(cand.signal_time)
+        in_window = (start_bound is None or t_norm >= start_bound) and (end_bound is None or t_norm <= end_bound)
+        if cand.signal_side == "buy":
+            if in_window:
+                raw_buy_total += 1
+            if liquidity_allowed_by_date:
+                allowed_codes = liquidity_allowed_by_date.get(_norm_date(t_norm))
+                if allowed_codes is not None and cand.code not in allowed_codes:
+                    if in_window and cand.group in cfg.allowed_groups:
+                        blocked_by_universe_liquidity += 1
+                    continue
+        liq_eligible_candidates.append(cand)
+
+    pct_filtered_candidates, blocked_by_percentile = _filter_candidates_by_rolling_percentile(
+        liq_eligible_candidates,
+        cfg,
+        start_bound=start_bound,
+        end_bound=end_bound,
+    )
 
     buy_by_time: Dict[str, List[SignalCandidate]] = {}
     sell_by_time_code: Dict[Tuple[str, str], SignalCandidate] = {}
-    raw_buy_total = 0
     qualified_buy_total = 0
 
-    for cand in candidates:
+    for cand in pct_filtered_candidates:
         t_norm = _norm_bar_time(cand.signal_time)
         if start_bound is not None and t_norm < start_bound:
             continue
         if end_bound is not None and t_norm > end_bound:
             continue
         if cand.signal_side == "buy":
-            raw_buy_total += 1
-            if _passes_buy_thresholds(cand, cfg):
-                qualified_buy_total += 1
-                buy_by_time.setdefault(t_norm, []).append(cand)
+            if not _passes_buy_thresholds(cand, cfg):
+                continue
+            qualified_buy_total += 1
+            buy_by_time.setdefault(t_norm, []).append(cand)
         elif cand.signal_side == "sell" and cfg.enable_sell_bsp_exit:
             if (
                 cand.group in cfg.sell_exit_groups
@@ -716,6 +925,8 @@ def run_portfolio_backtest(
         blocked_by_limit_up=blocked_by_limit_up,
         blocked_by_suspended=blocked_by_suspended,
         blocked_by_liquidity=blocked_by_liquidity,
+        blocked_by_universe_liquidity=blocked_by_universe_liquidity,
+        blocked_by_percentile=blocked_by_percentile,
         blocked_by_regime=blocked_by_regime,
         blocked_by_lot_cash=blocked_by_lot_cash,
         t1_delayed_exits=t1_delayed_exits,
@@ -757,7 +968,9 @@ def _compute_portfolio_metrics(
     blocked_by_limit_up: int,
     blocked_by_suspended: int,
     blocked_by_liquidity: int,
-    blocked_by_regime: int,
+    blocked_by_universe_liquidity: int = 0,
+    blocked_by_percentile: int = 0,
+    blocked_by_regime: int = 0,
     blocked_by_lot_cash: int,
     t1_delayed_exits: int,
     limit_down_delayed_exits: int,
@@ -864,6 +1077,8 @@ def _compute_portfolio_metrics(
         "blocked_by_limit_up": blocked_by_limit_up,
         "blocked_by_suspended": blocked_by_suspended,
         "blocked_by_liquidity": blocked_by_liquidity,
+        "blocked_by_universe_liquidity": blocked_by_universe_liquidity,
+        "blocked_by_percentile": blocked_by_percentile,
         "blocked_by_regime": blocked_by_regime,
         "blocked_by_lot_cash": blocked_by_lot_cash,
         "t1_delayed_exits": t1_delayed_exits,
@@ -1209,5 +1424,45 @@ def build_default_strategy_suite(
             min_stability_by_group={"first": 0.0, "second": 0.85},
             min_quality_by_group={"first": 0.58, "second": 0.40},
             rank_by="quality",
+        ),
+        "11_top300_first_roll05_trail12": BacktestConfig(
+            initial_capital=initial_capital,
+            exec_mode=exec_mode,
+            max_positions=10,
+            allowed_groups=("first",),
+            quality_top_pct=0.05,
+            percentile_lookback_days=20,
+            liquidity_top_n=300,
+            liquidity_lookback_days=20,
+            take_profit=0.12,
+            stop_loss=0.04,
+            trailing_stop=0.03,
+            trailing_activate=0.03,
+            horizon_bars=40,
+            enforce_t1=True,
+            rank_by="quality",
+            start_time=start_time,
+            end_time=end_time,
+        ),
+        "12_top300_first_roll05_trail_ma40": BacktestConfig(
+            initial_capital=initial_capital,
+            exec_mode=exec_mode,
+            max_positions=10,
+            allowed_groups=("first",),
+            quality_top_pct=0.05,
+            percentile_lookback_days=20,
+            liquidity_top_n=300,
+            liquidity_lookback_days=20,
+            take_profit=0.12,
+            stop_loss=0.04,
+            trailing_stop=0.03,
+            trailing_activate=0.03,
+            horizon_bars=40,
+            enforce_t1=True,
+            rank_by="quality",
+            regime_mode="csi300_ma",
+            regime_ma_bars=40,
+            start_time=start_time,
+            end_time=end_time,
         ),
     }

@@ -4,6 +4,7 @@ const filtersElement = document.getElementById('filters');
 const summaryElement = document.getElementById('summary');
 const distributionTitleElement = document.getElementById('distribution-title');
 const distributionElement = document.getElementById('distribution');
+const presetTop300FirstTop5Button = document.getElementById('preset-top300-first-top5');
 const presetSecondBuyButton = document.getElementById('preset-second-buy');
 const presetFirstQualityButton = document.getElementById('preset-first-quality');
 const presetThirdBuyButton = document.getElementById('preset-third-buy');
@@ -203,7 +204,15 @@ function renderMarketRegime(regime) {
 function renderSummary(data) {
   const summary = data.summary || {};
   const run = data.selected_run || {};
+  const filters = data.filters || {};
   const modelText = `${summary.model_name || run.model_name || '-'} / ${targetGroupLabel(summary.target_group || run.target_group)}`;
+  const poolLabel = filters.liquidity_pool === 'top300'
+    ? 'Top300大盘'
+    : (filters.liquidity_pool === 'top800' ? 'Top800中大盘' : '全A');
+  const topPctVal = Number(filters.quality_top_pct || 0);
+  const topPctLabel = topPctVal > 0
+    ? `Top${Math.round(topPctVal * 100)}%${filters.quality_top_pct_cutoff != null ? ` (>=${formatPct(filters.quality_top_pct_cutoff)})` : ''}`
+    : '关闭';
   summaryElement.innerHTML = [
     metric('模型 / 类型', modelText),
     metric('扫描股票', formatNumber(summary.scan_code_count ?? run.scan_code_count)),
@@ -213,9 +222,9 @@ function renderSummary(data) {
     metric('买 / 卖候选', `${formatNumber(summary.buy_candidate_count ?? run.buy_candidate_count)} / ${formatNumber(summary.sell_candidate_count ?? run.sell_candidate_count)}`),
     metric('均盈利质量', formatPct(summary.avg_quality)),
     metric('均综合分', formatPct(summary.avg_composite)),
-    metric('目标', targetTypesLabel(summary.target_bsp_types ?? run.target_bsp_types)),
-    metric('最小稳定 / 质量', `${formatPct(data.filters ? data.filters.min_prob : summary.min_prob)} / ${formatPct(data.filters ? data.filters.min_quality : 0)}`),
-    metric('分数区间', scoreRangeLabel(data.filters || {})),
+    metric('流动性池 / 分位', `${poolLabel} / ${topPctLabel}`),
+    metric('最小稳定 / 质量', `${formatPct(filters.min_prob ?? summary.min_prob)} / ${formatPct(filters.min_quality ?? 0)}`),
+    metric('分数区间', scoreRangeLabel(filters)),
     metric('运行ID', `#${run.id || '-'}`),
   ].join('');
 }
@@ -291,6 +300,26 @@ function renderStats(data) {
   }
 }
 
+function renderLiquidityCell(signal) {
+  const rank = signal.liquidity_rank;
+  const amtYi = signal.avg_daily_amount_yi;
+  if (rank == null && amtYi == null) return '-';
+  const rankHtml = rank != null
+    ? `<span class="rank-pill${rank <= 300 ? ' liq' : ''}">#${rank}</span>`
+    : '';
+  const amtHtml = amtYi != null ? `<span class="liq-sub">${formatNumber(amtYi, 1)}亿</span>` : '';
+  return `${rankHtml}${amtHtml}`;
+}
+
+function renderQualityCell(signal) {
+  const base = formatPct(signal.quality_probability);
+  const topRank = signal.quality_top_pct_rank;
+  if (topRank == null || signal.quality_probability == null) return base;
+  const pctNum = Math.max(1, Math.round(Number(topRank) * 100));
+  const pillClass = pctNum <= 10 ? 'rank-pill top' : 'rank-pill';
+  return `${base}<span class="${pillClass}" title="同批截面分位 Top ${pctNum}%">T${pctNum}%</span>`;
+}
+
 function renderSignals(signals) {
   const sortBy = (dashboardData && dashboardData.filters && dashboardData.filters.sort_by) || 'probability';
   signalCountElement.textContent = `${signals.length} 条`;
@@ -306,8 +335,9 @@ function renderSignals(signals) {
       <td><span class="model-tag" title="${escapeHtml(signal.model_name || '')}">${escapeHtml(modelText || '-')}</span></td>
       <td title="signal: ${escapeHtml(signalTime)}">${escapeHtml(signalTime)}</td>
       <td class="prob">${formatPct(signal.probability)}</td>
-      <td class="quality-prob">${formatPct(signal.quality_probability)}</td>
+      <td class="quality-prob">${renderQualityCell(signal)}</td>
       <td class="composite-score">${formatPct(signal.composite_score)}</td>
+      <td>${renderLiquidityCell(signal)}</td>
       <td class="attr-cell">${renderAttributions(signal, sortBy)}</td>
       <td>${formatNumber(signal.price, 2)}</td>
       <td>${signal.bi_idx}</td>
@@ -337,6 +367,8 @@ function paramsFromForm() {
   if (filtersElement.end_date.value) params.set('end_date', filtersElement.end_date.value);
   params.set('min_prob', filtersElement.min_prob.value !== '' ? filtersElement.min_prob.value : '0.6');
   params.set('min_quality', filtersElement.min_quality.value !== '' ? filtersElement.min_quality.value : '0');
+  if (filtersElement.liquidity_pool) params.set('liquidity_pool', filtersElement.liquidity_pool.value || 'all');
+  if (filtersElement.quality_top_pct) params.set('quality_top_pct', filtersElement.quality_top_pct.value || '0');
   params.set('sort_by', filtersElement.sort_by.value || 'probability');
   if (filtersElement.score_min.value) params.set('score_min', filtersElement.score_min.value);
   if (filtersElement.score_max.value) params.set('score_max', filtersElement.score_max.value);
@@ -443,6 +475,18 @@ filtersElement.side.addEventListener('change', () => {
   void applyFiltersAndReload();
 });
 
+if (filtersElement.liquidity_pool) {
+  filtersElement.liquidity_pool.addEventListener('change', () => {
+    void applyFiltersAndReload();
+  });
+}
+
+if (filtersElement.quality_top_pct) {
+  filtersElement.quality_top_pct.addEventListener('change', () => {
+    void applyFiltersAndReload();
+  });
+}
+
 filtersElement.sort_by.addEventListener('change', () => {
   filtersElement.score_min.value = '';
   filtersElement.score_max.value = '';
@@ -457,6 +501,23 @@ filtersElement.run_id.addEventListener('change', () => {
   void applyFiltersAndReload();
 });
 
+if (presetTop300FirstTop5Button) {
+  presetTop300FirstTop5Button.addEventListener('click', () => {
+    const firstRun = runs.find(r => r.target_group === 'first');
+    if (firstRun) filtersElement.run_id.value = String(firstRun.id);
+    filtersElement.side.value = 'buy';
+    filtersElement.min_prob.value = '0.00';
+    filtersElement.min_quality.value = '0.00';
+    if (filtersElement.liquidity_pool) filtersElement.liquidity_pool.value = 'top300';
+    if (filtersElement.quality_top_pct) filtersElement.quality_top_pct.value = '0.05';
+    filtersElement.sort_by.value = 'quality';
+    filtersElement.score_min.value = '';
+    filtersElement.score_max.value = '';
+    selectedBucketIndex = null;
+    void applyFiltersAndReload();
+  });
+}
+
 if (presetSecondBuyButton) {
   presetSecondBuyButton.addEventListener('click', () => {
     const secondRun = runs.find(r => r.target_group === 'second');
@@ -464,6 +525,8 @@ if (presetSecondBuyButton) {
     filtersElement.side.value = 'buy';
     filtersElement.min_prob.value = '0.85';
     filtersElement.min_quality.value = '0.40';
+    if (filtersElement.liquidity_pool) filtersElement.liquidity_pool.value = 'all';
+    if (filtersElement.quality_top_pct) filtersElement.quality_top_pct.value = '0';
     filtersElement.sort_by.value = 'composite';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';
@@ -479,6 +542,8 @@ if (presetFirstQualityButton) {
     filtersElement.side.value = 'buy';
     filtersElement.min_prob.value = '0.00';
     filtersElement.min_quality.value = '0.58';
+    if (filtersElement.liquidity_pool) filtersElement.liquidity_pool.value = 'all';
+    if (filtersElement.quality_top_pct) filtersElement.quality_top_pct.value = '0';
     filtersElement.sort_by.value = 'quality';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';
@@ -494,6 +559,8 @@ if (presetThirdBuyButton) {
     filtersElement.side.value = 'buy';
     filtersElement.min_prob.value = '0.60';
     filtersElement.min_quality.value = '0.30';
+    if (filtersElement.liquidity_pool) filtersElement.liquidity_pool.value = 'all';
+    if (filtersElement.quality_top_pct) filtersElement.quality_top_pct.value = '0';
     filtersElement.sort_by.value = 'composite';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';

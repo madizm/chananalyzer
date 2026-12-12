@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from bisect import bisect_right
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
+
+import numpy as np
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -14,6 +17,13 @@ RUN_TABLE = "bsp_probability_scan_runs"
 SIGNAL_TABLE = "bsp_probability_scan_signals"
 TOP_INDUSTRY_LIMIT = 10
 TOP_CONCEPT_LIMIT = 10
+LIQUIDITY_LOOKBACK_DAYS = 20
+LIQUIDITY_POOL_LIMITS: Dict[str, Optional[int]] = {
+    "all": None,
+    "top300": 300,
+    "top800": 800,
+}
+_LIQUIDITY_RANK_CACHE: Dict[Tuple[str, int, str, int], Dict[str, Dict[str, Any]]] = {}
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -210,9 +220,9 @@ def build_market_regime_status(
         "status": "allow" if allow_open else "defensive",
         "label": "允许开仓（站上30M MA40）" if allow_open else "建议防御（跌破30M MA40）",
         "advice": (
-            "满足沪深300 30M均线择时门控，可结合「二买精选 / 一买高赔率」择优开仓。"
+            "沪深300站上30M MA40，建议优先使用「大盘一买Top5% / 二买精选」，配合移动止盈（+3%启动、回撤3%止盈）把握波段。"
             if allow_open
-            else "沪深300位于30M MA40下方，回测显示宜控仓观望或提高质量门槛。"
+            else "沪深300位于30M MA40下方，回测显示宜控仓防御，仅关注流动性Top300内Top5%买点并收紧止盈止损。"
         ),
         "breadth_date": breadth_date,
         "hot_ratio": round(hot_ratio, 4) if hot_ratio is not None else None,
@@ -310,6 +320,199 @@ def _attach_concepts(conn: sqlite3.Connection, signals: List[Dict[str, Any]]) ->
 
     for signal in signals:
         signal["concepts"] = concept_by_code.get(str(signal.get("code") or ""), [])
+
+
+def _is_a_share_stock_code(code: str) -> bool:
+    clean = str(code or "").strip()
+    return len(clean) == 6 and clean.isdigit()
+
+
+def _load_liquidity_ranks(
+    conn: sqlite3.Connection,
+    *,
+    db_path: Path,
+    lookback_days: int = LIQUIDITY_LOOKBACK_DAYS,
+) -> Dict[str, Dict[str, Any]]:
+    """Compute market-wide 20-day average daily turnover ranks for 6-digit A-share stocks.
+
+    Uses the `(code, kl_type, timestamp)` index on `kline_data` and caches by
+    `(db_path, mtime_ns, latest_day_ts, lookback_days)` for sub-millisecond UI filtering.
+    """
+    if not _table_exists(conn, "kline_data"):
+        return {}
+
+    n_days = max(1, int(lookback_days))
+    try:
+        day_rows = conn.execute(
+            """
+            SELECT timestamp
+            FROM kline_data
+            WHERE code = '000300.SH' AND kl_type = 'DAY'
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (n_days,),
+        ).fetchall()
+        if not day_rows:
+            day_rows = conn.execute(
+                """
+                SELECT DISTINCT timestamp
+                FROM kline_data
+                WHERE kl_type = 'DAY'
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (n_days,),
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+
+    if not day_rows:
+        return {}
+
+    latest_ts = str(day_rows[0]["timestamp"])
+    min_ts = str(day_rows[-1]["timestamp"])
+    try:
+        mtime_ns = int(db_path.stat().st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+    cache_key = (str(db_path.resolve()), mtime_ns, latest_ts, n_days)
+    cached = _LIQUIDITY_RANK_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    codes: List[str] = []
+    if _table_exists(conn, "stock_info"):
+        try:
+            codes = [
+                str(r["code"]).strip()
+                for r in conn.execute("SELECT code FROM stock_info").fetchall()
+                if _is_a_share_stock_code(str(r["code"]))
+            ]
+        except sqlite3.Error:
+            codes = []
+    if not codes:
+        try:
+            codes = [
+                str(r["code"]).strip()
+                for r in conn.execute(
+                    "SELECT DISTINCT code FROM kline_data WHERE kl_type = 'DAY' AND timestamp >= ?",
+                    (min_ts,),
+                ).fetchall()
+                if _is_a_share_stock_code(str(r["code"]))
+            ]
+        except sqlite3.Error:
+            return {}
+
+    avg_amt_wan: Dict[str, float] = {}
+    for offset in range(0, len(codes), 800):
+        batch = codes[offset : offset + 800]
+        placeholders = ",".join("?" for _ in batch)
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT code, AVG(amount) AS avg_amt
+                FROM kline_data
+                WHERE code IN ({placeholders})
+                  AND kl_type = 'DAY'
+                  AND timestamp >= ?
+                  AND amount > 0
+                GROUP BY code
+                """,
+                [*batch, min_ts],
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for r in rows:
+            if r["avg_amt"] is not None:
+                avg_amt_wan[str(r["code"]).strip()] = float(r["avg_amt"])
+
+    ranked_items = sorted(avg_amt_wan.items(), key=lambda item: (-item[1], item[0]))
+    result: Dict[str, Dict[str, Any]] = {}
+    for idx, (code, amt_wan) in enumerate(ranked_items, start=1):
+        result[code] = {
+            "liquidity_rank": idx,
+            "avg_daily_amount_yi": round(amt_wan / 10_000.0, 2),
+        }
+
+    # Keep cache bounded
+    if len(_LIQUIDITY_RANK_CACHE) > 8:
+        _LIQUIDITY_RANK_CACHE.clear()
+    _LIQUIDITY_RANK_CACHE[cache_key] = result
+    return result
+
+
+def _attach_liquidity(
+    conn: sqlite3.Connection,
+    signals: List[Dict[str, Any]],
+    *,
+    db_path: Path,
+) -> int:
+    if not signals:
+        return 0
+    ranks = _load_liquidity_ranks(conn, db_path=db_path)
+    for signal in signals:
+        info = ranks.get(str(signal.get("code") or "").strip())
+        if info is not None:
+            signal["liquidity_rank"] = info["liquidity_rank"]
+            signal["avg_daily_amount_yi"] = info["avg_daily_amount_yi"]
+        else:
+            signal["liquidity_rank"] = None
+            signal["avg_daily_amount_yi"] = None
+    return len(ranks)
+
+
+def _passes_liquidity_pool(signal: Dict[str, Any], liquidity_pool: str) -> bool:
+    top_n = LIQUIDITY_POOL_LIMITS.get(liquidity_pool)
+    if top_n is None:
+        return True
+    rank = signal.get("liquidity_rank")
+    return rank is not None and int(rank) <= top_n
+
+
+def _attach_quality_percentiles(
+    signals: List[Dict[str, Any]],
+    *,
+    liquidity_pool: str = "all",
+    quality_top_pct: float = 0.0,
+) -> Dict[Tuple[str, str], float]:
+    """Attach cross-sectional quality_percentile within each `(target_group, signal_side)` cohort.
+
+    When `liquidity_pool` is `top300` or `top800`, computes the reference distribution
+    within that liquidity pool so high-volatility micro-caps do not distort large-cap ranks.
+    Returns `{(target_group, signal_side): quantile_cutoff}` when `quality_top_pct > 0`.
+    """
+    pools: Dict[Tuple[str, str], List[float]] = {}
+    for signal in signals:
+        if not _passes_liquidity_pool(signal, liquidity_pool):
+            continue
+        q_val = _optional_float(signal.get("quality_probability"))
+        if q_val is None:
+            continue
+        key = (str(signal.get("target_group") or ""), str(signal.get("signal_side") or ""))
+        pools.setdefault(key, []).append(q_val)
+
+    sorted_pools: Dict[Tuple[str, str], List[float]] = {k: sorted(v) for k, v in pools.items()}
+    cutoffs: Dict[Tuple[str, str], float] = {}
+    if 0.0 < quality_top_pct < 1.0:
+        for k, vals in sorted_pools.items():
+            if vals:
+                cutoffs[k] = float(np.quantile(vals, 1.0 - quality_top_pct))
+
+    for signal in signals:
+        q_val = _optional_float(signal.get("quality_probability"))
+        key = (str(signal.get("target_group") or ""), str(signal.get("signal_side") or ""))
+        vals = sorted_pools.get(key)
+        if q_val is None or not vals or not _passes_liquidity_pool(signal, liquidity_pool):
+            signal["quality_percentile"] = None
+            signal["quality_top_pct_rank"] = None
+            continue
+        pctl = bisect_right(vals, q_val) / float(len(vals))
+        signal["quality_percentile"] = round(pctl, 4)
+        # Human-friendly "Top X%" rank (e.g. 0.05 means Top 5%)
+        signal["quality_top_pct_rank"] = round(max(1.0 / len(vals), 1.0 - pctl + (1.0 / len(vals))), 4)
+
+    return cutoffs
 
 
 def _metric_value(signal: Dict[str, Any], metric: str) -> Optional[float]:
@@ -482,6 +685,9 @@ def _filter_signals(
     side: str,
     min_prob: float,
     min_quality: float,
+    liquidity_pool: str = "all",
+    quality_top_pct: float = 0.0,
+    quality_cutoffs: Optional[Dict[Tuple[str, str], float]] = None,
     score_metric: str,
     score_min: Optional[float],
     score_max: Optional[float],
@@ -497,6 +703,8 @@ def _filter_signals(
         probability = float(signal.get("probability") or 0.0)
         quality_probability = _optional_float(signal.get("quality_probability"))
         if side != "both" and signal.get("signal_side") != side:
+            continue
+        if not _passes_liquidity_pool(signal, liquidity_pool):
             continue
         if industry and industry != "all" and (signal.get("industry") or "未分类") != industry:
             continue
@@ -521,6 +729,13 @@ def _filter_signals(
                 continue
             if min_quality > 0.0 and (quality_probability is None or quality_probability < min_quality):
                 continue
+            if 0.0 < quality_top_pct < 1.0:
+                if quality_probability is None:
+                    continue
+                key = (str(signal.get("target_group") or ""), str(signal.get("signal_side") or ""))
+                cutoff = (quality_cutoffs or {}).get(key)
+                if cutoff is not None and quality_probability < cutoff - 1e-12:
+                    continue
         open_dt = _signal_time(signal)
         if start_dt is not None and (open_dt is None or open_dt < start_dt):
             continue
@@ -578,6 +793,8 @@ def build_signal_dashboard(
     run_id: Optional[int] = None,
     min_prob: float = 0.60,
     min_quality: float = 0.0,
+    liquidity_pool: str = "all",
+    quality_top_pct: float = 0.0,
     sort_by: str = "probability",
     score_min: Optional[float] = None,
     score_max: Optional[float] = None,
@@ -592,6 +809,9 @@ def build_signal_dashboard(
     if not db_path.exists():
         return _empty_payload("扫描数据库不存在，请先运行模型扫描。")
 
+    clean_pool = liquidity_pool if liquidity_pool in LIQUIDITY_POOL_LIMITS else "all"
+    clean_top_pct = float(quality_top_pct or 0.0)
+
     with _connect(db_path) as conn:
         if not _table_exists(conn, RUN_TABLE) or not _table_exists(conn, SIGNAL_TABLE):
             return _empty_payload("扫描结果表不存在，请先运行模型扫描。")
@@ -600,17 +820,26 @@ def build_signal_dashboard(
             return _empty_payload("暂无扫描记录。")
         all_signals = _load_signals(conn, int(selected_run["id"]))
         _attach_concepts(conn, all_signals)
+        liquidity_universe_size = _attach_liquidity(conn, all_signals, db_path=db_path)
         market_regime = build_market_regime_status(conn)
         runs = list_signal_runs(limit=20, db_path=db_path)["runs"]
 
     has_quality = any(signal.get("quality_probability") is not None for signal in all_signals)
     score_metric = sort_by if (sort_by in ("quality", "composite") and has_quality) else "probability"
+    quality_cutoffs = _attach_quality_percentiles(
+        all_signals,
+        liquidity_pool=clean_pool,
+        quality_top_pct=clean_top_pct,
+    )
 
     filtered = _filter_signals(
         all_signals,
         side=side,
         min_prob=min_prob,
         min_quality=min_quality,
+        liquidity_pool=clean_pool,
+        quality_top_pct=clean_top_pct,
+        quality_cutoffs=quality_cutoffs,
         score_metric=score_metric,
         score_min=score_min,
         score_max=score_max,
@@ -620,10 +849,18 @@ def build_signal_dashboard(
         end_date=end_date,
     )
     filtered = _sort_signals(filtered, sort_by)[:max(1, min(limit, 1000))]
+    active_group = str(selected_run.get("target_group") or "")
+    effective_side_cutoff = (
+        quality_cutoffs.get((active_group, side))
+        if side in ("buy", "sell")
+        else quality_cutoffs.get((active_group, "buy"))
+    )
     summary_payload = dict(selected_run.get("summary") or selected_run)
     summary_payload["has_quality"] = has_quality
     summary_payload["avg_quality"] = _avg_optional(all_signals, "quality_probability")
     summary_payload["avg_composite"] = _avg_optional(all_signals, "composite_score")
+    summary_payload["liquidity_universe_size"] = liquidity_universe_size
+    summary_payload["quality_top_pct_cutoff"] = round(effective_side_cutoff, 4) if effective_side_cutoff is not None else None
 
     return {
         "available": True,
@@ -647,6 +884,9 @@ def build_signal_dashboard(
             "run_id": selected_run["id"],
             "min_prob": min_prob,
             "min_quality": min_quality,
+            "liquidity_pool": clean_pool,
+            "quality_top_pct": clean_top_pct,
+            "quality_top_pct_cutoff": round(effective_side_cutoff, 4) if effective_side_cutoff is not None else None,
             "sort_by": sort_by,
             "score_metric": score_metric,
             "score_min": score_min,

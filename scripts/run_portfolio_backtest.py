@@ -92,12 +92,15 @@ def _collect_needed_codes(
     """Identify union of codes that can ever be bought across strategies (avoids loading unused stocks)."""
     needed = set()
     has_unfiltered = any(
-        cfg.min_stability <= 0.0
-        and cfg.min_quality <= 0.0
-        and cfg.min_composite <= 0.0
-        and not cfg.min_stability_by_group
-        and not cfg.min_quality_by_group
-        and not cfg.min_composite_by_group
+        (
+            cfg.min_stability <= 0.0
+            and cfg.min_quality <= 0.0
+            and cfg.min_composite <= 0.0
+            and not cfg.min_stability_by_group
+            and not cfg.min_quality_by_group
+            and not cfg.min_composite_by_group
+        )
+        or (cfg.liquidity_top_n is not None and cfg.liquidity_top_n > 0)
         for cfg in suite.values()
     )
     if has_unfiltered:
@@ -134,7 +137,14 @@ def parse_args():
     parser.add_argument("--rank-by", choices=["composite", "quality", "stability"], default="composite")
     parser.add_argument("--take-profit", type=float, default=0.05)
     parser.add_argument("--stop-loss", type=float, default=0.03)
+    parser.add_argument("--trailing-stop", type=float, default=None, help="移动止盈回撤比例，如 0.03 表示从最高点回撤3%%触发。")
+    parser.add_argument("--trailing-activate", type=float, default=0.02, help="移动止盈激活盈利阈值，如 0.03 表示浮盈3%%后启动。")
     parser.add_argument("--horizon-bars", type=int, default=24)
+    parser.add_argument("--quality-top-pct", type=float, default=None, help="因果滚动截面质量分位阈值，如 0.10 表示仅保留近20日Top10%%。")
+    parser.add_argument("--percentile-lookback-days", type=int, default=20)
+    parser.add_argument("--liquidity-top-n", type=int, default=None, help="因果T-1日均成交额流动性池上限，如 300 或 800。")
+    parser.add_argument("--liquidity-lookback-days", type=int, default=20)
+    parser.add_argument("--min-daily-amount-yi", type=float, default=0.0, help="因果T-1日均成交额下限（亿元）。")
     parser.add_argument("--enable-sell-exit", action="store_true")
     parser.add_argument("--regime-mode", choices=["none", "csi300_ma", "avoid_overheated", "ice_contrarian"], default="none")
     parser.add_argument("--max-bar-participation-pct", type=float, default=0.05)
@@ -183,12 +193,19 @@ def main():
                 exec_mode=args.exec_mode,
                 take_profit=args.take_profit,
                 stop_loss=args.stop_loss,
+                trailing_stop=args.trailing_stop,
+                trailing_activate=args.trailing_activate,
                 horizon_bars=args.horizon_bars,
                 max_bar_participation_pct=args.max_bar_participation_pct,
                 rank_by=args.rank_by,
                 allowed_groups=groups,
                 min_stability=args.min_prob,
                 min_quality=args.min_quality,
+                quality_top_pct=args.quality_top_pct,
+                percentile_lookback_days=args.percentile_lookback_days,
+                liquidity_top_n=args.liquidity_top_n,
+                liquidity_lookback_days=args.liquidity_lookback_days,
+                min_avg_daily_amount_yuan=float(args.min_daily_amount_yi or 0.0) * 1e8,
                 enable_sell_bsp_exit=args.enable_sell_exit,
                 regime_mode=args.regime_mode,
                 benchmark_code=args.benchmark_code,
@@ -198,7 +215,12 @@ def main():
         }
 
     needed_codes = _collect_needed_codes(candidates, suite)
-    bar_load_start = _shift_date(eff_start, -5)
+    max_liq_lookback = max(
+        (cfg.liquidity_lookback_days for cfg in suite.values() if cfg.liquidity_top_n or cfg.min_avg_daily_amount_yuan > 0),
+        default=0,
+    )
+    lookback_cal_days = max(5, max_liq_lookback * 2) if max_liq_lookback > 0 else 5
+    bar_load_start = _shift_date(eff_start, -lookback_cal_days)
     bar_load_end = _shift_date(eff_end, 10) if eff_end else None
 
     print(
