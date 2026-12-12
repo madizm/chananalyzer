@@ -430,8 +430,8 @@ if (presetSecondBuyButton) {
     const secondRun = runs.find(r => r.target_group === 'second');
     if (secondRun) filtersElement.run_id.value = String(secondRun.id);
     filtersElement.side.value = 'buy';
-    filtersElement.min_prob.value = '0.70';
-    filtersElement.min_quality.value = '0.30';
+    filtersElement.min_prob.value = '0.85';
+    filtersElement.min_quality.value = '0.40';
     filtersElement.sort_by.value = 'composite';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';
@@ -446,7 +446,7 @@ if (presetFirstQualityButton) {
     if (firstRun) filtersElement.run_id.value = String(firstRun.id);
     filtersElement.side.value = 'buy';
     filtersElement.min_prob.value = '0.00';
-    filtersElement.min_quality.value = '0.45';
+    filtersElement.min_quality.value = '0.58';
     filtersElement.sort_by.value = 'quality';
     filtersElement.score_min.value = '';
     filtersElement.score_max.value = '';

@@ -1,0 +1,1213 @@
+"""Portfolio-level A-share backtest engine for Chan BSP dual-target ML signals.
+
+Simulates realistic multi-stock execution bar-by-bar on 30M OHLCV bars with:
+- Zero-lookahead `next_open` (default) or `same_close` execution
+- A-share T+1 settlement lock (shares bought on date D cannot be sold on date D)
+- Flat limit-up buy rejection & limit-down / suspension sell deferral
+- Board lot rounding (100 shares), commission (+ minimum), stamp duty, transfer fee & slippage
+- Optional 30M bar liquidity/capacity participation cap (`max_bar_participation_pct`)
+- Concurrent slot contention ranking by `composite_score` / `quality_prob` / `stability_prob`
+- Triple-Barrier TP/SL/Horizon exits + optional trailing stop + AI Sell-BSP collaborative exit
+- Optional causal market regime filter (CSI300 30M MA trend or T-1 market ice/hot breadth)
+"""
+from __future__ import annotations
+
+import math
+import sqlite3
+from bisect import bisect_left
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from Common.ModelUniverse import (
+    EQUITY_UNIVERSE,
+    MODEL_DIRECTORIES,
+    QUALITY_MODEL_DIRECTORIES,
+)
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_DB_PATH = ROOT_DIR / "chan.db"
+DEFAULT_BENCHMARK_CODE = "000300.SH"
+
+_ALIGN_KEY_COLS = [
+    "code",
+    "decision_time",
+    "bi_begin_time",
+    "bi_end_time",
+    "bi_direction",
+]
+
+
+def _norm_bar_time(value: Any) -> str:
+    text = str(value or "").strip().replace("-", "/")
+    return text[:16]
+
+
+def _norm_date(value: Any) -> str:
+    text = str(value or "").strip().replace("/", "-")
+    return text[:10]
+
+
+def _date_to_timestamp_bound(date_text: str, *, end: bool = False) -> str:
+    d = _norm_date(date_text)
+    return f"{d} 23:59:59" if end else f"{d} 00:00:00"
+
+
+@dataclass(frozen=True)
+class Bar:
+    time: str
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+    amount_yuan: float = 0.0
+    prev_close: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class SignalCandidate:
+    code: str
+    group: str  # "first" | "second" | "third"
+    signal_side: str  # "buy" | "sell"
+    signal_time: str  # normalized "YYYY/MM/DD HH:MM"
+    signal_date: str  # normalized "YYYY-MM-DD"
+    entry_price: float
+    stability_prob: float
+    quality_prob: float
+    composite_score: float
+
+
+@dataclass
+class BacktestConfig:
+    initial_capital: float = 1_000_000.0
+    max_positions: int = 10
+    position_pct: Optional[float] = None  # defaults to 1.0 / max_positions
+    exec_mode: str = "next_open"  # "next_open" | "same_close"
+    take_profit: float = 0.05
+    stop_loss: float = 0.03
+    trailing_stop: Optional[float] = None
+    trailing_activate: float = 0.02
+    horizon_bars: int = 24
+    enforce_t1: bool = True
+    lot_size: int = 100
+    commission_rate: float = 0.00015
+    min_commission: float = 5.0
+    stamp_duty_rate: float = 0.0005
+    transfer_fee_rate: float = 0.00001
+    slippage_bps: float = 5.0
+    max_bar_participation_pct: float = 0.05
+    limit_move_pct: float = 0.095
+    rank_by: str = "composite"  # "composite" | "quality" | "stability"
+    allowed_groups: Tuple[str, ...] = ("first", "second", "third")
+    min_stability: float = 0.0
+    min_quality: float = 0.0
+    min_composite: float = 0.0
+    min_stability_by_group: Dict[str, float] = field(default_factory=dict)
+    min_quality_by_group: Dict[str, float] = field(default_factory=dict)
+    min_composite_by_group: Dict[str, float] = field(default_factory=dict)
+    allow_pyramid: bool = False
+    enable_sell_bsp_exit: bool = False
+    sell_exit_groups: Tuple[str, ...] = ("first", "second", "third")
+    sell_exit_min_stability: float = 0.0
+    sell_exit_min_quality: float = 0.45
+    regime_mode: str = "none"  # "none" | "csi300_ma" | "avoid_overheated" | "ice_contrarian"
+    regime_ma_bars: int = 40
+    regime_hot_max: float = 0.85
+    regime_ice_min: float = 0.0
+    benchmark_code: str = DEFAULT_BENCHMARK_CODE
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+
+
+@dataclass
+class _Position:
+    code: str
+    group: str
+    signal_time: str
+    entry_time: str
+    entry_date: str
+    entry_price: float
+    shares: float
+    entry_cost: float
+    entry_fee: float
+    stability_prob: float
+    quality_prob: float
+    composite_score: float
+    high_watermark: float
+    bars_held: int = 0
+    pending_sell_group: Optional[str] = None
+    had_t1_block: bool = False
+
+
+@dataclass
+class TradeRecord:
+    code: str
+    group: str
+    signal_time: str
+    entry_time: str
+    exit_time: str
+    entry_price: float
+    exit_price: float
+    shares: float
+    gross_pnl: float
+    fees: float
+    net_pnl: float
+    gross_return: float
+    net_return: float
+    holding_bars: int
+    stability_prob: float
+    quality_prob: float
+    composite_score: float
+    exit_reason: str
+
+
+@dataclass
+class DailyNavPoint:
+    date: str
+    equity: float
+    cash: float
+    market_value: float
+    open_positions: int
+    nav: float
+    daily_return: float
+    drawdown: float
+    benchmark_nav: Optional[float] = None
+
+
+@dataclass
+class BacktestResult:
+    metrics: Dict[str, Any]
+    trades: List[TradeRecord]
+    daily_nav: List[DailyNavPoint]
+
+
+def _bar_notional_yuan(bar: Bar) -> float:
+    if bar.amount_yuan > 0:
+        return float(bar.amount_yuan)
+    if bar.volume > 0 and bar.close > 0:
+        return float(bar.volume) * float(bar.close)
+    return 0.0
+
+
+def _is_flat_limit_up(bar: Bar, limit_move_pct: float) -> bool:
+    if bar.prev_close is None or bar.prev_close <= 0:
+        return False
+    if abs(bar.high - bar.low) > 1e-8:
+        return False
+    return (bar.close - bar.prev_close) / bar.prev_close >= limit_move_pct
+
+
+def _is_flat_limit_down(bar: Bar, limit_move_pct: float) -> bool:
+    if bar.prev_close is None or bar.prev_close <= 0:
+        return False
+    if abs(bar.high - bar.low) > 1e-8:
+        return False
+    return (bar.prev_close - bar.close) / bar.prev_close >= limit_move_pct
+
+
+def _calc_buy_fee(gross_amount: float, cfg: BacktestConfig) -> float:
+    if gross_amount <= 0:
+        return 0.0
+    comm = max(gross_amount * cfg.commission_rate, cfg.min_commission)
+    transfer = gross_amount * cfg.transfer_fee_rate
+    return float(comm + transfer)
+
+
+def _calc_sell_fee(gross_amount: float, cfg: BacktestConfig) -> float:
+    if gross_amount <= 0:
+        return 0.0
+    comm = max(gross_amount * cfg.commission_rate, cfg.min_commission)
+    stamp = gross_amount * cfg.stamp_duty_rate
+    transfer = gross_amount * cfg.transfer_fee_rate
+    return float(comm + stamp + transfer)
+
+
+def _round_lot_shares(raw_shares: float, lot_size: int) -> float:
+    if raw_shares <= 0:
+        return 0.0
+    if lot_size <= 1:
+        return float(int(raw_shares))
+    lots = int(raw_shares // lot_size)
+    return float(lots * lot_size)
+
+
+def _rank_key(cand: SignalCandidate, rank_by: str) -> Tuple[float, float, str, str]:
+    if rank_by == "quality":
+        primary = cand.quality_prob
+    elif rank_by == "stability":
+        primary = cand.stability_prob
+    else:
+        primary = cand.composite_score
+    return (float(primary), float(cand.quality_prob), cand.code, cand.group)
+
+
+def _passes_buy_thresholds(cand: SignalCandidate, cfg: BacktestConfig) -> bool:
+    if cand.group not in cfg.allowed_groups:
+        return False
+    min_stab = max(cfg.min_stability, float(cfg.min_stability_by_group.get(cand.group, 0.0)))
+    min_qual = max(cfg.min_quality, float(cfg.min_quality_by_group.get(cand.group, 0.0)))
+    min_comp = max(cfg.min_composite, float(cfg.min_composite_by_group.get(cand.group, 0.0)))
+    return (
+        cand.stability_prob >= min_stab
+        and cand.quality_prob >= min_qual
+        and cand.composite_score >= min_comp
+    )
+
+
+def _build_bar_map(bars: Sequence[Bar]) -> Dict[str, Bar]:
+    return {bar.time: bar for bar in bars}
+
+
+def _compute_csi300_ma_gate(
+    benchmark_bars: Optional[Sequence[Bar]],
+    ma_bars: int,
+) -> Dict[str, bool]:
+    if not benchmark_bars:
+        return {}
+    closes: List[float] = []
+    gate: Dict[str, bool] = {}
+    win = max(1, int(ma_bars))
+    for bar in benchmark_bars:
+        closes.append(float(bar.close))
+        if len(closes) < win:
+            gate[bar.time] = True
+        else:
+            ma = sum(closes[-win:]) / float(win)
+            gate[bar.time] = float(bar.close) >= ma
+    return gate
+
+
+def _build_breadth_regime_gate(
+    timeline: Sequence[str],
+    cfg: BacktestConfig,
+    db_path: Path,
+) -> Dict[str, bool]:
+    if cfg.regime_mode not in {"avoid_overheated", "ice_contrarian"} or not db_path.exists():
+        return {}
+    try:
+        from Debug.bsp_market_context import get_market_context_store
+
+        store = get_market_context_store(db_path)
+        store._ensure_loaded()
+    except Exception:
+        return {}
+    if not store._breadth_dates:
+        return {}
+
+    daily_cache: Dict[str, bool] = {}
+    gate: Dict[str, bool] = {}
+    for ts in timeline:
+        day_str = _norm_date(ts)
+        if day_str not in daily_cache:
+            b_idx = bisect_left(store._breadth_dates, day_str) - 1
+            allow = True
+            if b_idx >= 0:
+                t1_date = store._breadth_dates[b_idx]
+                mp = store._market_map.get((t1_date, "price"))
+                if mp is not None:
+                    ice_ratio = float(mp[4])
+                    hot_ratio = float(mp[5])
+                    if cfg.regime_mode == "avoid_overheated":
+                        allow = hot_ratio <= cfg.regime_hot_max and ice_ratio >= cfg.regime_ice_min
+                    elif cfg.regime_mode == "ice_contrarian":
+                        allow = ice_ratio >= max(cfg.regime_ice_min, 0.25)
+            daily_cache[day_str] = allow
+        gate[ts] = daily_cache[day_str]
+    return gate
+
+
+def run_portfolio_backtest(
+    candidates: Sequence[SignalCandidate],
+    bars_by_code: Dict[str, Sequence[Bar]],
+    config: Optional[BacktestConfig] = None,
+    *,
+    benchmark_bars: Optional[Sequence[Bar]] = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> BacktestResult:
+    """Execute a chronological, T+1-compliant portfolio simulation over 30M bars."""
+    cfg = config or BacktestConfig()
+    if cfg.exec_mode not in {"next_open", "same_close"}:
+        raise ValueError(f"不支持的 exec_mode: {cfg.exec_mode}")
+    if cfg.max_positions <= 0:
+        raise ValueError("max_positions 必须大于 0")
+    if cfg.initial_capital <= 0:
+        raise ValueError("initial_capital 必须大于 0")
+
+    pos_pct = float(cfg.position_pct) if cfg.position_pct is not None else (1.0 / cfg.max_positions)
+    slip = float(cfg.slippage_bps) / 10_000.0
+    start_bound = _norm_bar_time(cfg.start_time) if cfg.start_time else None
+    end_bound = _norm_bar_time(cfg.end_time) if cfg.end_time else None
+
+    bar_map_by_code: Dict[str, Dict[str, Bar]] = {
+        code: _build_bar_map(bars) for code, bars in bars_by_code.items()
+    }
+    bench_map: Dict[str, Bar] = _build_bar_map(benchmark_bars) if benchmark_bars else {}
+
+    time_set = set()
+    if benchmark_bars:
+        for bar in benchmark_bars:
+            if (start_bound is None or bar.time >= start_bound) and (end_bound is None or bar.time <= end_bound):
+                time_set.add(bar.time)
+    else:
+        for bars in bars_by_code.values():
+            for bar in bars:
+                if (start_bound is None or bar.time >= start_bound) and (end_bound is None or bar.time <= end_bound):
+                    time_set.add(bar.time)
+    for cand in candidates:
+        t_norm = _norm_bar_time(cand.signal_time)
+        if (start_bound is None or t_norm >= start_bound) and (end_bound is None or t_norm <= end_bound):
+            if cand.code in bar_map_by_code and t_norm in bar_map_by_code[cand.code]:
+                time_set.add(t_norm)
+    timeline = sorted(time_set)
+    if not timeline:
+        return BacktestResult(
+            metrics={"error": "empty_timeline", "trade_count": 0},
+            trades=[],
+            daily_nav=[],
+        )
+
+    csi_gate = _compute_csi300_ma_gate(benchmark_bars, cfg.regime_ma_bars) if cfg.regime_mode == "csi300_ma" else {}
+    breadth_gate = _build_breadth_regime_gate(timeline, cfg, db_path)
+
+    buy_by_time: Dict[str, List[SignalCandidate]] = {}
+    sell_by_time_code: Dict[Tuple[str, str], SignalCandidate] = {}
+    raw_buy_total = 0
+    qualified_buy_total = 0
+
+    for cand in candidates:
+        t_norm = _norm_bar_time(cand.signal_time)
+        if start_bound is not None and t_norm < start_bound:
+            continue
+        if end_bound is not None and t_norm > end_bound:
+            continue
+        if cand.signal_side == "buy":
+            raw_buy_total += 1
+            if _passes_buy_thresholds(cand, cfg):
+                qualified_buy_total += 1
+                buy_by_time.setdefault(t_norm, []).append(cand)
+        elif cand.signal_side == "sell" and cfg.enable_sell_bsp_exit:
+            if (
+                cand.group in cfg.sell_exit_groups
+                and cand.stability_prob >= cfg.sell_exit_min_stability
+                and cand.quality_prob >= cfg.sell_exit_min_quality
+            ):
+                key = (t_norm, cand.code)
+                prev = sell_by_time_code.get(key)
+                if prev is None or cand.quality_prob > prev.quality_prob:
+                    sell_by_time_code[key] = cand
+
+    cash = float(cfg.initial_capital)
+    positions: List[_Position] = []
+    last_price: Dict[str, float] = {}
+    trades: List[TradeRecord] = []
+    daily_nav: List[DailyNavPoint] = []
+    pending_buys: List[SignalCandidate] = []
+
+    blocked_by_slots = 0
+    blocked_by_duplicate = 0
+    blocked_by_limit_up = 0
+    blocked_by_suspended = 0
+    blocked_by_liquidity = 0
+    blocked_by_regime = 0
+    blocked_by_lot_cash = 0
+    t1_delayed_exits = 0
+    limit_down_delayed_exits = 0
+    total_fees_paid = 0.0
+    total_buy_notional = 0.0
+    total_sell_notional = 0.0
+    bench_base_close: Optional[float] = None
+    last_bench_close: Optional[float] = None
+    peak_equity = float(cfg.initial_capital)
+    prev_day_equity = float(cfg.initial_capital)
+
+    def _attempt_open(cand: SignalCandidate, bar: Bar, exec_time: str, exec_date: str, is_open_exec: bool) -> None:
+        nonlocal cash, total_fees_paid, total_buy_notional
+        nonlocal blocked_by_slots, blocked_by_duplicate, blocked_by_limit_up
+        nonlocal blocked_by_suspended, blocked_by_liquidity, blocked_by_lot_cash
+
+        if len(positions) >= cfg.max_positions:
+            blocked_by_slots += 1
+            return
+        if not cfg.allow_pyramid and any(p.code == cand.code for p in positions):
+            blocked_by_duplicate += 1
+            return
+        if bar is None or bar.close <= 0 or bar.open <= 0:
+            blocked_by_suspended += 1
+            return
+        if _is_flat_limit_up(bar, cfg.limit_move_pct):
+            blocked_by_limit_up += 1
+            return
+
+        ref_price = float(bar.open if is_open_exec else bar.close)
+        fill_price = ref_price * (1.0 + slip)
+        if fill_price <= 0:
+            blocked_by_suspended += 1
+            return
+
+        held_mv = sum(p.shares * last_price.get(p.code, p.entry_price) for p in positions)
+        cur_equity = cash + held_mv
+        target_budget = min(cash, cur_equity * pos_pct)
+        if cfg.max_bar_participation_pct > 0:
+            bar_yuan = _bar_notional_yuan(bar)
+            if bar_yuan > 0:
+                cap_budget = bar_yuan * float(cfg.max_bar_participation_pct)
+                if cap_budget < target_budget:
+                    if cap_budget < fill_price * max(1, cfg.lot_size):
+                        blocked_by_liquidity += 1
+                        return
+                    target_budget = cap_budget
+
+        est_fee_rate = cfg.commission_rate + cfg.transfer_fee_rate + 1e-6
+        max_afford = max(0.0, (target_budget - cfg.min_commission) / (1.0 + est_fee_rate))
+        shares = _round_lot_shares(max_afford / fill_price, cfg.lot_size)
+        if shares <= 0:
+            blocked_by_lot_cash += 1
+            return
+
+        gross_cost = shares * fill_price
+        fee = _calc_buy_fee(gross_cost, cfg)
+        total_outlay = gross_cost + fee
+        if total_outlay > cash + 1e-6:
+            shares = _round_lot_shares((cash - cfg.min_commission) / (fill_price * (1.0 + est_fee_rate)), cfg.lot_size)
+            if shares <= 0:
+                blocked_by_lot_cash += 1
+                return
+            gross_cost = shares * fill_price
+            fee = _calc_buy_fee(gross_cost, cfg)
+            total_outlay = gross_cost + fee
+            if total_outlay > cash + 1e-6:
+                blocked_by_lot_cash += 1
+                return
+
+        cash -= total_outlay
+        total_fees_paid += fee
+        total_buy_notional += gross_cost
+        last_price[cand.code] = float(bar.close)
+        positions.append(
+            _Position(
+                code=cand.code,
+                group=cand.group,
+                signal_time=_norm_bar_time(cand.signal_time),
+                entry_time=exec_time,
+                entry_date=exec_date,
+                entry_price=fill_price,
+                shares=shares,
+                entry_cost=total_outlay,
+                entry_fee=fee,
+                stability_prob=cand.stability_prob,
+                quality_prob=cand.quality_prob,
+                composite_score=cand.composite_score,
+                high_watermark=float(bar.high if is_open_exec else bar.close),
+                bars_held=0,
+            )
+        )
+
+    def _close_position(pos: _Position, raw_exit_price: float, exit_time: str, reason: str) -> None:
+        nonlocal cash, total_fees_paid, total_sell_notional
+        fill_price = max(raw_exit_price * (1.0 - slip), 1e-4)
+        gross_proceeds = pos.shares * fill_price
+        sell_fee = _calc_sell_fee(gross_proceeds, cfg)
+        net_proceeds = gross_proceeds - sell_fee
+        cash += net_proceeds
+        total_fees_paid += sell_fee
+        total_sell_notional += gross_proceeds
+
+        total_fees = pos.entry_fee + sell_fee
+        gross_pnl = gross_proceeds - (pos.shares * pos.entry_price)
+        net_pnl = net_proceeds - pos.entry_cost
+        gross_ret = (fill_price - pos.entry_price) / pos.entry_price
+        net_ret = net_pnl / max(pos.entry_cost, 1e-8)
+
+        trades.append(
+            TradeRecord(
+                code=pos.code,
+                group=pos.group,
+                signal_time=pos.signal_time,
+                entry_time=pos.entry_time,
+                exit_time=exit_time,
+                entry_price=pos.entry_price,
+                exit_price=fill_price,
+                shares=pos.shares,
+                gross_pnl=gross_pnl,
+                fees=total_fees,
+                net_pnl=net_pnl,
+                gross_return=gross_ret,
+                net_return=net_ret,
+                holding_bars=pos.bars_held,
+                stability_prob=pos.stability_prob,
+                quality_prob=pos.quality_prob,
+                composite_score=pos.composite_score,
+                exit_reason=reason,
+            )
+        )
+
+    n_bars = len(timeline)
+    for idx_t, ts in enumerate(timeline):
+        cur_date = _norm_date(ts)
+
+        b_bar = bench_map.get(ts)
+        if b_bar is not None and b_bar.close > 0:
+            if bench_base_close is None:
+                bench_base_close = float(b_bar.close)
+            last_bench_close = float(b_bar.close)
+
+        # Update last known prices for open positions first so open sizing uses fresh marks
+        for pos in positions:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is not None and bar.close > 0:
+                last_price[pos.code] = float(bar.close)
+
+        # 1. Process exits on bar `ts`
+        remaining_positions: List[_Position] = []
+        for pos in positions:
+            bar = bar_map_by_code.get(pos.code, {}).get(ts)
+            if bar is None:
+                remaining_positions.append(pos)
+                continue
+
+            pos.bars_held += 1
+            t1_ok = (not cfg.enforce_t1) or (cur_date > pos.entry_date)
+            limit_down = _is_flat_limit_down(bar, cfg.limit_move_pct)
+            tp_price = pos.entry_price * (1.0 + cfg.take_profit)
+            sl_price = pos.entry_price * (1.0 - cfg.stop_loss)
+
+            exit_price: Optional[float] = None
+            exit_reason: Optional[str] = None
+
+            if not t1_ok:
+                # Check if barrier would have triggered on entry day for T+1 telemetry
+                if bar.low <= sl_price or bar.high >= tp_price:
+                    if not pos.had_t1_block:
+                        t1_delayed_exits += 1
+                        pos.had_t1_block = True
+            elif limit_down:
+                limit_down_delayed_exits += 1
+            else:
+                # Conservative ordering: Stop-Loss checked strictly BEFORE Take-Profit
+                if bar.open <= sl_price:
+                    exit_price, exit_reason = float(bar.open), "stop_loss_gap"
+                elif bar.low <= sl_price:
+                    exit_price, exit_reason = float(sl_price), "stop_loss"
+                elif cfg.trailing_stop is not None and pos.high_watermark >= pos.entry_price * (1.0 + cfg.trailing_activate):
+                    trail_px = pos.high_watermark * (1.0 - cfg.trailing_stop)
+                    if bar.open <= trail_px:
+                        exit_price, exit_reason = float(bar.open), "trailing_stop"
+                    elif bar.low <= trail_px:
+                        exit_price, exit_reason = float(trail_px), "trailing_stop"
+                if exit_reason is None:
+                    if bar.open >= tp_price:
+                        exit_price, exit_reason = float(bar.open), "take_profit_gap"
+                    elif bar.high >= tp_price:
+                        exit_price, exit_reason = float(tp_price), "take_profit"
+                    elif pos.pending_sell_group is not None:
+                        px = float(bar.open if cfg.exec_mode == "next_open" else bar.close)
+                        exit_price, exit_reason = px, f"sell_bsp_{pos.pending_sell_group}"
+                    elif cfg.horizon_bars > 0 and pos.bars_held >= cfg.horizon_bars:
+                        exit_price, exit_reason = float(bar.close), "horizon_timeout"
+
+            if exit_reason is not None and exit_price is not None:
+                _close_position(pos, exit_price, ts, exit_reason)
+            else:
+                pos.high_watermark = max(pos.high_watermark, float(bar.high))
+                remaining_positions.append(pos)
+        positions = remaining_positions
+
+        # 2. Fill pending next_open buy orders queued from previous bar close
+        if cfg.exec_mode == "next_open" and pending_buys:
+            for cand in pending_buys:
+                bar = bar_map_by_code.get(cand.code, {}).get(ts)
+                _attempt_open(cand, bar, ts, cur_date, is_open_exec=True)
+            pending_buys = []
+
+        # 3. Evaluate sell BSP triggers arriving at bar `ts` close
+        if cfg.enable_sell_bsp_exit and positions:
+            new_remaining: List[_Position] = []
+            for pos in positions:
+                sell_sig = sell_by_time_code.get((ts, pos.code))
+                if sell_sig is None:
+                    new_remaining.append(pos)
+                    continue
+                if cfg.exec_mode == "same_close":
+                    bar = bar_map_by_code.get(pos.code, {}).get(ts)
+                    t1_ok = (not cfg.enforce_t1) or (cur_date > pos.entry_date)
+                    if bar is not None and t1_ok and not _is_flat_limit_down(bar, cfg.limit_move_pct):
+                        _close_position(pos, float(bar.close), ts, f"sell_bsp_{sell_sig.group}")
+                        continue
+                    pos.pending_sell_group = sell_sig.group
+                else:
+                    pos.pending_sell_group = sell_sig.group
+                new_remaining.append(pos)
+            positions = new_remaining
+
+        # 4. Evaluate new buy BSP signals arriving at bar `ts` close
+        todays_cands = buy_by_time.get(ts)
+        if todays_cands:
+            allow_regime = True
+            if csi_gate and not csi_gate.get(ts, True):
+                allow_regime = False
+            if breadth_gate and not breadth_gate.get(ts, True):
+                allow_regime = False
+
+            ranked = sorted(todays_cands, key=lambda c: _rank_key(c, cfg.rank_by), reverse=True)
+            if not allow_regime:
+                blocked_by_regime += len(ranked)
+            elif cfg.exec_mode == "same_close":
+                for cand in ranked:
+                    bar = bar_map_by_code.get(cand.code, {}).get(ts)
+                    _attempt_open(cand, bar, ts, cur_date, is_open_exec=False)
+            else:
+                # Queue ranked candidates for next bar open (don't queue duplicates of active holdings)
+                held_codes = {p.code for p in positions}
+                seen_q = set()
+                for cand in ranked:
+                    if not cfg.allow_pyramid and (cand.code in held_codes or cand.code in seen_q):
+                        blocked_by_duplicate += 1
+                        continue
+                    seen_q.add(cand.code)
+                    pending_buys.append(cand)
+
+        # 5. Daily close mark-to-market snapshot
+        is_day_end = (idx_t == n_bars - 1) or (_norm_date(timeline[idx_t + 1]) != cur_date)
+        if is_day_end:
+            mv = 0.0
+            for pos in positions:
+                bar = bar_map_by_code.get(pos.code, {}).get(ts)
+                px = float(bar.close) if (bar is not None and bar.close > 0) else last_price.get(pos.code, pos.entry_price)
+                last_price[pos.code] = px
+                mv += pos.shares * px
+            equity = cash + mv
+            peak_equity = max(peak_equity, equity)
+            dd = (equity - peak_equity) / peak_equity if peak_equity > 0 else 0.0
+            daily_ret = (equity - prev_day_equity) / prev_day_equity if prev_day_equity > 0 else 0.0
+            prev_day_equity = equity
+            bench_nav = (
+                float(last_bench_close / bench_base_close)
+                if bench_base_close is not None and last_bench_close is not None and bench_base_close > 0
+                else None
+            )
+            daily_nav.append(
+                DailyNavPoint(
+                    date=cur_date,
+                    equity=float(equity),
+                    cash=float(cash),
+                    market_value=float(mv),
+                    open_positions=len(positions),
+                    nav=float(equity / cfg.initial_capital),
+                    daily_return=float(daily_ret),
+                    drawdown=float(dd),
+                    benchmark_nav=bench_nav,
+                )
+            )
+
+    metrics = _compute_portfolio_metrics(
+        cfg=cfg,
+        trades=trades,
+        daily_nav=daily_nav,
+        open_positions=positions,
+        raw_buy_total=raw_buy_total,
+        qualified_buy_total=qualified_buy_total,
+        blocked_by_slots=blocked_by_slots,
+        blocked_by_duplicate=blocked_by_duplicate,
+        blocked_by_limit_up=blocked_by_limit_up,
+        blocked_by_suspended=blocked_by_suspended,
+        blocked_by_liquidity=blocked_by_liquidity,
+        blocked_by_regime=blocked_by_regime,
+        blocked_by_lot_cash=blocked_by_lot_cash,
+        t1_delayed_exits=t1_delayed_exits,
+        limit_down_delayed_exits=limit_down_delayed_exits,
+        total_fees_paid=total_fees_paid,
+        total_buy_notional=total_buy_notional,
+        total_sell_notional=total_sell_notional,
+    )
+    return BacktestResult(metrics=metrics, trades=trades, daily_nav=daily_nav)
+
+
+def _max_dd_duration(daily_nav: Sequence[DailyNavPoint]) -> int:
+    if not daily_nav:
+        return 0
+    peak = -math.inf
+    cur_dur = 0
+    max_dur = 0
+    for pt in daily_nav:
+        if pt.equity >= peak - 1e-9:
+            peak = pt.equity
+            cur_dur = 0
+        else:
+            cur_dur += 1
+            if cur_dur > max_dur:
+                max_dur = cur_dur
+    return int(max_dur)
+
+
+def _compute_portfolio_metrics(
+    *,
+    cfg: BacktestConfig,
+    trades: Sequence[TradeRecord],
+    daily_nav: Sequence[DailyNavPoint],
+    open_positions: Sequence[_Position],
+    raw_buy_total: int,
+    qualified_buy_total: int,
+    blocked_by_slots: int,
+    blocked_by_duplicate: int,
+    blocked_by_limit_up: int,
+    blocked_by_suspended: int,
+    blocked_by_liquidity: int,
+    blocked_by_regime: int,
+    blocked_by_lot_cash: int,
+    t1_delayed_exits: int,
+    limit_down_delayed_exits: int,
+    total_fees_paid: float,
+    total_buy_notional: float,
+    total_sell_notional: float,
+) -> Dict[str, Any]:
+    n_days = len(daily_nav)
+    final_nav = daily_nav[-1].nav if daily_nav else 1.0
+    total_return = final_nav - 1.0
+    ann_return = (final_nav ** (252.0 / max(n_days, 1))) - 1.0 if n_days > 0 and final_nav > 0 else 0.0
+    max_dd = min((pt.drawdown for pt in daily_nav), default=0.0)
+    max_dd_dur = _max_dd_duration(daily_nav)
+
+    daily_rets = np.array([pt.daily_return for pt in daily_nav], dtype=float)
+    std_ret = float(np.std(daily_rets, ddof=1)) if len(daily_rets) >= 2 else 0.0
+    mean_ret = float(np.mean(daily_rets)) if len(daily_rets) >= 1 else 0.0
+    sharpe = float((mean_ret / std_ret) * math.sqrt(252.0)) if std_ret > 1e-12 else 0.0
+
+    downside = daily_rets[daily_rets < 0.0]
+    down_std = float(np.sqrt(np.mean(downside ** 2))) if len(downside) > 0 else 0.0
+    sortino = float((mean_ret / down_std) * math.sqrt(252.0)) if down_std > 1e-12 else 0.0
+    calmar = float(ann_return / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
+
+    bench_navs = [pt.benchmark_nav for pt in daily_nav if pt.benchmark_nav is not None]
+    bench_ret = (bench_navs[-1] - 1.0) if bench_navs else None
+    excess_ret = (total_return - bench_ret) if bench_ret is not None else None
+
+    info_ratio: Optional[float] = None
+    if len(daily_nav) >= 2 and all(pt.benchmark_nav is not None for pt in daily_nav):
+        b_nav_arr = np.array([pt.benchmark_nav for pt in daily_nav], dtype=float)
+        b_rets = np.zeros_like(b_nav_arr)
+        b_rets[1:] = (b_nav_arr[1:] - b_nav_arr[:-1]) / np.maximum(b_nav_arr[:-1], 1e-12)
+        active = daily_rets - b_rets
+        active_std = float(np.std(active[1:], ddof=1)) if len(active) > 2 else 0.0
+        if active_std > 1e-12:
+            info_ratio = float((np.mean(active[1:]) / active_std) * math.sqrt(252.0))
+
+    n_trades = len(trades)
+    wins = [t for t in trades if t.net_pnl > 0]
+    losses = [t for t in trades if t.net_pnl <= 0]
+    win_rate = len(wins) / n_trades if n_trades > 0 else 0.0
+    sum_win = sum(t.net_pnl for t in wins)
+    sum_loss = abs(sum(t.net_pnl for t in losses))
+    profit_factor = (sum_win / sum_loss) if sum_loss > 1e-9 else (math.inf if sum_win > 0 else 0.0)
+    avg_trade_ret = sum(t.net_return for t in trades) / n_trades if n_trades > 0 else 0.0
+    avg_gross_ret = sum(t.gross_return for t in trades) / n_trades if n_trades > 0 else 0.0
+    avg_hold = sum(t.holding_bars for t in trades) / n_trades if n_trades > 0 else 0.0
+
+    exit_reason_counts: Dict[str, int] = {}
+    group_counts: Dict[str, int] = {}
+    group_wins: Dict[str, int] = {}
+    for t in trades:
+        exit_reason_counts[t.exit_reason] = exit_reason_counts.get(t.exit_reason, 0) + 1
+        group_counts[t.group] = group_counts.get(t.group, 0) + 1
+        if t.net_pnl > 0:
+            group_wins[t.group] = group_wins.get(t.group, 0) + 1
+
+    group_stats = {
+        g: {
+            "trades": cnt,
+            "win_rate": round(group_wins.get(g, 0) / cnt, 4),
+            "avg_net_return": round(
+                sum(t.net_return for t in trades if t.group == g) / cnt, 5
+            ),
+        }
+        for g, cnt in sorted(group_counts.items())
+    }
+    avg_equity = float(np.mean([pt.equity for pt in daily_nav])) if daily_nav else cfg.initial_capital
+    avg_daily_turnover = ((total_buy_notional + total_sell_notional) * 0.5) / max(avg_equity * max(n_days, 1), 1.0)
+    avg_exposure = float(np.mean([pt.market_value / max(pt.equity, 1.0) for pt in daily_nav])) if daily_nav else 0.0
+
+    return {
+        "start_date": daily_nav[0].date if daily_nav else None,
+        "end_date": daily_nav[-1].date if daily_nav else None,
+        "trading_days": n_days,
+        "initial_capital": cfg.initial_capital,
+        "final_equity": round(daily_nav[-1].equity, 2) if daily_nav else cfg.initial_capital,
+        "total_return": round(total_return, 5),
+        "annualized_return": round(ann_return, 5),
+        "benchmark_return": round(bench_ret, 5) if bench_ret is not None else None,
+        "excess_return": round(excess_ret, 5) if excess_ret is not None else None,
+        "max_drawdown": round(max_dd, 5),
+        "max_dd_duration_days": max_dd_dur,
+        "sharpe_ratio": round(sharpe, 3),
+        "sortino_ratio": round(sortino, 3),
+        "calmar_ratio": round(calmar, 3),
+        "information_ratio": round(info_ratio, 3) if info_ratio is not None else None,
+        "trade_count": n_trades,
+        "open_positions_at_end": len(open_positions),
+        "win_rate": round(win_rate, 4),
+        "profit_factor": round(profit_factor, 3) if math.isfinite(profit_factor) else None,
+        "avg_trade_net_return": round(avg_trade_ret, 5),
+        "avg_trade_gross_return": round(avg_gross_ret, 5),
+        "avg_holding_bars": round(avg_hold, 2),
+        "avg_exposure": round(avg_exposure, 4),
+        "avg_daily_turnover": round(avg_daily_turnover, 4),
+        "total_fees_paid": round(total_fees_paid, 2),
+        "fee_drag_pct": round(total_fees_paid / cfg.initial_capital, 5),
+        "raw_buy_signals": raw_buy_total,
+        "qualified_buy_signals": qualified_buy_total,
+        "blocked_by_slots": blocked_by_slots,
+        "blocked_by_duplicate": blocked_by_duplicate,
+        "blocked_by_limit_up": blocked_by_limit_up,
+        "blocked_by_suspended": blocked_by_suspended,
+        "blocked_by_liquidity": blocked_by_liquidity,
+        "blocked_by_regime": blocked_by_regime,
+        "blocked_by_lot_cash": blocked_by_lot_cash,
+        "t1_delayed_exits": t1_delayed_exits,
+        "limit_down_delayed_exits": limit_down_delayed_exits,
+        "exit_reason_counts": exit_reason_counts,
+        "group_stats": group_stats,
+    }
+
+
+def load_bars_from_db(
+    codes: Iterable[str],
+    *,
+    start_date: str,
+    end_date: Optional[str] = None,
+    kl_type: str = "30M",
+    db_path: Path = DEFAULT_DB_PATH,
+    chunk_size: int = 400,
+) -> Dict[str, List[Bar]]:
+    """Batch-load chronological OHLCV bars for `codes` using `(code, kl_type, timestamp)` index."""
+    unique_codes = sorted({str(c).strip() for c in codes if str(c).strip()})
+    if not unique_codes or not Path(db_path).exists():
+        return {}
+
+    ts_start = _date_to_timestamp_bound(start_date, end=False)
+    ts_end = _date_to_timestamp_bound(end_date, end=True) if end_date else None
+    result: Dict[str, List[Bar]] = {}
+
+    with sqlite3.connect(db_path) as conn:
+        for idx in range(0, len(unique_codes), chunk_size):
+            chunk = unique_codes[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            params: List[Any] = [*chunk, kl_type, ts_start]
+            end_clause = ""
+            if ts_end is not None:
+                end_clause = " AND timestamp <= ?"
+                params.append(ts_end)
+            rows = conn.execute(
+                f"""
+                SELECT code, date, open, high, low, close, volume, amount
+                FROM kline_data
+                WHERE code IN ({placeholders})
+                  AND kl_type = ?
+                  AND timestamp >= ?{end_clause}
+                ORDER BY code ASC, date ASC
+                """,
+                params,
+            ).fetchall()
+
+            cur_code: Optional[str] = None
+            cur_bars: List[Bar] = []
+            prev_close: Optional[float] = None
+            for r_code, r_date, r_o, r_h, r_l, r_c, r_v, r_amt in rows:
+                c_str = str(r_code)
+                if c_str != cur_code:
+                    if cur_code is not None:
+                        result[cur_code] = cur_bars
+                    cur_code = c_str
+                    cur_bars = []
+                    prev_close = None
+                bar_close = float(r_c)
+                bar_vol = float(r_v or 0.0)
+                amt_yuan = float(r_amt) * 10_000.0 if (r_amt is not None and float(r_amt) > 0) else 0.0
+                bar = Bar(
+                    time=_norm_bar_time(r_date),
+                    date=_norm_date(r_date),
+                    open=float(r_o),
+                    high=float(r_h),
+                    low=float(r_l),
+                    close=bar_close,
+                    volume=bar_vol,
+                    amount_yuan=amt_yuan,
+                    prev_close=prev_close,
+                )
+                cur_bars.append(bar)
+                prev_close = bar_close
+            if cur_code is not None:
+                result[cur_code] = cur_bars
+
+    return result
+
+
+def load_oos_candidates_from_models(
+    *,
+    model_root: Path = ROOT_DIR / "Debug" / "model_output",
+    universe: str = EQUITY_UNIVERSE,
+    groups: Tuple[str, ...] = ("first", "second", "third"),
+    sides: Tuple[str, ...] = ("buy", "sell"),
+    common_start_time: Optional[str] = None,
+    common_end_time: Optional[str] = None,
+) -> Tuple[List[SignalCandidate], Optional[str], Optional[str]]:
+    """Load strictly out-of-sample (time-split test) dual-target scored BSP candidates.
+
+    Aligns each stability `samples.csv` with its paired quality `samples.csv` using
+    `(code, decision_time, bi_begin_time, bi_end_time, bi_direction)`. When
+    `common_start_time` is omitted, defaults to the max split_time across loaded groups
+    so all groups share an identical OOS comparison calendar.
+    """
+    stab_dirs = MODEL_DIRECTORIES[universe]
+    qual_dirs = QUALITY_MODEL_DIRECTORIES[universe]
+
+    merged_frames: List[pd.DataFrame] = []
+    group_split_times: List[str] = []
+
+    for grp in groups:
+        for side in sides:
+            s_dir = Path(model_root) / stab_dirs[(grp, side)]
+            q_dir = Path(model_root) / qual_dirs[(grp, side)]
+            s_csv = s_dir / "samples.csv"
+            q_csv = q_dir / "samples.csv"
+            if not s_csv.exists() or not q_csv.exists():
+                continue
+
+            s_df = pd.read_csv(s_csv, dtype={"code": str})
+            q_df = pd.read_csv(q_csv, dtype={"code": str})
+            s_df = s_df[s_df["score"].notna()].copy()
+            q_df = q_df[q_df["score"].notna()].copy()
+            if s_df.empty or q_df.empty:
+                continue
+
+            group_split_times.append(_norm_bar_time(q_df["open_time"].min()))
+            s_df = s_df.drop_duplicates(subset=_ALIGN_KEY_COLS)
+            q_df = q_df.drop_duplicates(subset=_ALIGN_KEY_COLS)
+            merged = pd.merge(
+                q_df[[*_ALIGN_KEY_COLS, "open_time", "entry_price", "score"]],
+                s_df[[*_ALIGN_KEY_COLS, "score"]],
+                on=_ALIGN_KEY_COLS,
+                suffixes=("_q", "_s"),
+                how="inner",
+            )
+            if merged.empty:
+                continue
+            merged["group"] = grp
+            merged["signal_side"] = side
+            merged_frames.append(merged)
+
+    if not merged_frames:
+        return [], None, None
+
+    eff_start = common_start_time or max(group_split_times)
+    eff_start_norm = _norm_bar_time(eff_start)
+    eff_end_norm = _norm_bar_time(common_end_time) if common_end_time else None
+
+    full_df = pd.concat(merged_frames, ignore_index=True)
+    full_df["norm_time"] = full_df["open_time"].map(_norm_bar_time)
+    full_df = full_df[full_df["norm_time"] >= eff_start_norm]
+    if eff_end_norm is not None:
+        full_df = full_df[full_df["norm_time"] <= eff_end_norm]
+
+    eff_end_actual = str(full_df["norm_time"].max()) if not full_df.empty else eff_end_norm
+    candidates: List[SignalCandidate] = []
+    for row in full_df.itertuples(index=False):
+        s_prob = float(row.score_s)
+        q_prob = float(row.score_q)
+        candidates.append(
+            SignalCandidate(
+                code=str(row.code),
+                group=str(row.group),
+                signal_side=str(row.signal_side),
+                signal_time=str(row.norm_time),
+                signal_date=_norm_date(row.norm_time),
+                entry_price=float(row.entry_price),
+                stability_prob=s_prob,
+                quality_prob=q_prob,
+                composite_score=s_prob * q_prob,
+            )
+        )
+    return candidates, eff_start_norm, eff_end_actual
+
+
+def load_candidates_from_scan_db(
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+    universe: str = EQUITY_UNIVERSE,
+    run_ids: Optional[Sequence[int]] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+) -> Tuple[List[SignalCandidate], Optional[str], Optional[str]]:
+    """Load persisted scan signals from `bsp_probability_scan_signals` for portfolio replay."""
+    if not Path(db_path).exists():
+        return [], None, None
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        if run_ids:
+            placeholders = ",".join("?" for _ in run_ids)
+            run_filter = f"r.id IN ({placeholders})"
+            params: List[Any] = list(run_ids)
+        else:
+            run_filter = "r.universe = ?"
+            params = [universe]
+
+        rows = conn.execute(
+            f"""
+            SELECT s.code, s.target_group, s.signal_side,
+                   COALESCE(NULLIF(s.decision_time, ''), s.open_time) AS ts,
+                   s.price, s.probability, s.quality_probability, s.composite_score
+            FROM bsp_probability_scan_signals AS s
+            JOIN bsp_probability_scan_runs AS r ON r.id = s.run_id
+            WHERE {run_filter}
+            """,
+            params,
+        ).fetchall()
+
+    dedup: Dict[Tuple[str, str, str, str], SignalCandidate] = {}
+    start_norm = _norm_bar_time(start_time) if start_time else None
+    end_norm = _norm_bar_time(end_time) if end_time else None
+
+    for r in rows:
+        t_norm = _norm_bar_time(r["ts"])
+        if not t_norm:
+            continue
+        if start_norm is not None and t_norm < start_norm:
+            continue
+        if end_norm is not None and t_norm > end_norm:
+            continue
+        s_prob = float(r["probability"] or 0.0)
+        q_prob = float(r["quality_probability"]) if r["quality_probability"] is not None else 0.0
+        comp = float(r["composite_score"]) if r["composite_score"] is not None else (s_prob * q_prob)
+        cand = SignalCandidate(
+            code=str(r["code"]),
+            group=str(r["target_group"]),
+            signal_side=str(r["signal_side"]),
+            signal_time=t_norm,
+            signal_date=_norm_date(t_norm),
+            entry_price=float(r["price"] or 0.0),
+            stability_prob=s_prob,
+            quality_prob=q_prob,
+            composite_score=comp,
+        )
+        key = (cand.code, cand.group, cand.signal_side, cand.signal_time)
+        prev = dedup.get(key)
+        if prev is None or cand.composite_score > prev.composite_score:
+            dedup[key] = cand
+
+    cands = sorted(dedup.values(), key=lambda c: (c.signal_time, c.code, c.group, c.signal_side))
+    if not cands:
+        return [], start_norm, end_norm
+    return cands, cands[0].signal_time, cands[-1].signal_time
+
+
+def build_default_strategy_suite(
+    *,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    exec_mode: str = "next_open",
+    initial_capital: float = 1_000_000.0,
+) -> Dict[str, BacktestConfig]:
+    """Return a structured comparison suite for Chan BSP ML portfolio ablations."""
+    common = {
+        "initial_capital": initial_capital,
+        "exec_mode": exec_mode,
+        "take_profit": 0.05,
+        "stop_loss": 0.03,
+        "horizon_bars": 24,
+        "enforce_t1": True,
+        "start_time": start_time,
+        "end_time": end_time,
+    }
+    return {
+        "1_unfiltered_12_baseline": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first", "second"),
+            rank_by="composite",
+        ),
+        "2_stability_only_12": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first", "second"),
+            min_stability=0.65,
+            rank_by="stability",
+        ),
+        "3_quality_only_q058_first": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first",),
+            min_quality=0.58,
+            rank_by="quality",
+        ),
+        "4_second_high_conv_s085_q040": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("second",),
+            min_stability=0.85,
+            min_quality=0.40,
+            rank_by="composite",
+        ),
+        "5_dual_target_calibrated_12": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first", "second"),
+            min_stability_by_group={"first": 0.0, "second": 0.85},
+            min_quality_by_group={"first": 0.58, "second": 0.40},
+            rank_by="quality",
+        ),
+        "6_synergy_with_sell_exit": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first", "second"),
+            min_stability_by_group={"first": 0.0, "second": 0.85},
+            min_quality_by_group={"first": 0.58, "second": 0.40},
+            rank_by="quality",
+            enable_sell_bsp_exit=True,
+            sell_exit_groups=("first", "second", "third"),
+            sell_exit_min_stability=0.0,
+            sell_exit_min_quality=0.45,
+        ),
+        "7_synergy_add_third_buy": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first", "second", "third"),
+            min_stability_by_group={"first": 0.0, "second": 0.85, "third": 0.65},
+            min_quality_by_group={"first": 0.58, "second": 0.40, "third": 0.35},
+            rank_by="quality",
+            enable_sell_bsp_exit=True,
+            sell_exit_groups=("first", "second", "third"),
+            sell_exit_min_stability=0.0,
+            sell_exit_min_quality=0.45,
+        ),
+        "8_first_q060_csi300_ma_gate": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("first",),
+            min_quality=0.60,
+            rank_by="quality",
+            regime_mode="csi300_ma",
+            regime_ma_bars=40,
+        ),
+        "9_second_s085_csi300_ma_gate": BacktestConfig(
+            **common,
+            max_positions=10,
+            allowed_groups=("second",),
+            min_stability=0.85,
+            min_quality=0.40,
+            rank_by="composite",
+            regime_mode="csi300_ma",
+            regime_ma_bars=40,
+        ),
+        "10_diversified_top20": BacktestConfig(
+            **common,
+            max_positions=20,
+            allowed_groups=("first", "second"),
+            min_stability_by_group={"first": 0.0, "second": 0.85},
+            min_quality_by_group={"first": 0.58, "second": 0.40},
+            rank_by="quality",
+        ),
+    }
