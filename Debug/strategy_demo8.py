@@ -86,7 +86,9 @@ from Debug.bsp_model_core import (
     compute_daily_cs_auc,
     compute_feature_baseline,
     compute_feature_importance,
+    compute_quality_sample_weights,
     expected_calibration_error,
+    fit_estimator_with_weights,
     get_model_params,
     purge_overlapping_train_samples,
     safe_brier_score,
@@ -340,6 +342,9 @@ def collect_confirmed_bi_samples_for_code(
     benchmark_code: str = DEFAULT_BENCHMARK_CODE,
     tp_atr_mult: float = 3.5,
     sl_atr_mult: float = 2.1,
+    quality_exec_mode: str = "next_open",
+    quality_cost_drag: float = 0.0018,
+    quality_gap_aware: bool = True,
 ) -> Tuple[str, List[SignalSample]]:
     def _builder(*args, **kwargs):
         kwargs["include_market_context"] = include_market_context
@@ -364,6 +369,9 @@ def collect_confirmed_bi_samples_for_code(
             benchmark_code=benchmark_code,
             tp_atr_mult=tp_atr_mult,
             sl_atr_mult=sl_atr_mult,
+            exec_mode=quality_exec_mode,
+            cost_drag=quality_cost_drag,
+            gap_aware=quality_gap_aware,
         )
     if label_task == "stability":
         if label_mode != "point_in_time":
@@ -502,6 +510,9 @@ def collect_confirmed_bi_samples(
     benchmark_code: str = DEFAULT_BENCHMARK_CODE,
     tp_atr_mult: float = 3.5,
     sl_atr_mult: float = 2.1,
+    quality_exec_mode: str = "next_open",
+    quality_cost_drag: float = 0.0018,
+    quality_gap_aware: bool = True,
 ) -> List[SignalSample]:
     worker_count = resolve_signal_workers(signal_workers, len(codes))
     samples_by_code: Dict[str, List[SignalSample]] = {}
@@ -530,6 +541,9 @@ def collect_confirmed_bi_samples(
                     benchmark_code,
                     tp_atr_mult,
                     sl_atr_mult,
+                    quality_exec_mode,
+                    quality_cost_drag,
+                    quality_gap_aware,
                 )
                 samples_by_code[code] = code_samples
                 print(f"{code}: 确认{bi_name}样本 {len(code_samples)}")
@@ -560,6 +574,9 @@ def collect_confirmed_bi_samples(
                     benchmark_code,
                     tp_atr_mult,
                     sl_atr_mult,
+                    quality_exec_mode,
+                    quality_cost_drag,
+                    quality_gap_aware,
                 ): code
                 for code in codes
             }
@@ -715,6 +732,7 @@ def train_correctness_model(
     model_type: str = "hgb",
     calibration: str = "none",
     purge_overlap: bool = True,
+    sample_weight_mode: str = "none",
 ):
     effective_train = list(train_samples)
     purged_count = 0
@@ -726,13 +744,15 @@ def train_correctness_model(
     x_test = build_matrix(test_samples, feature_meta)
     y_test = [int(sample.label) for sample in test_samples]
 
+    eff_weight_mode = sample_weight_mode if label_task == "quality" else "none"
+    sample_weight = compute_quality_sample_weights(effective_train, mode=eff_weight_mode)
     model = build_bsp_estimator(
         model_type=model_type,
         calibration=calibration,
         random_state=random_state,
         sample_count=len(effective_train),
     )
-    model.fit(x_train, y_train)
+    fit_estimator_with_weights(model, x_train, y_train, sample_weight)
 
     test_prob = model.predict_proba(x_test)[:, 1]
     test_pred = [int(prob >= 0.5) for prob in test_prob]
@@ -778,6 +798,7 @@ def run_walk_forward_validation(
     model_type: str = "hgb",
     calibration: str = "none",
     keep_pseudo_features: bool = False,
+    sample_weight_mode: str = "none",
 ) -> List[Dict]:
     sorted_samples = sorted(samples, key=lambda sample: (sample.open_time, sample.code, sample.open_klu_idx))
     rows = []
@@ -834,6 +855,7 @@ def run_walk_forward_validation(
             label_task,
             model_type=model_type,
             calibration=calibration,
+            sample_weight_mode=sample_weight_mode,
         )
         window_metrics.pop("time_period_metrics", None)
         row.update(window_metrics)
@@ -1004,6 +1026,10 @@ def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict
         "stability_window_mode": args.stability_window_mode,
         "quality_horizon_bars": getattr(args, "quality_horizon_bars", 24),
         "quality_mode": getattr(args, "quality_mode", "fixed"),
+        "quality_exec_mode": getattr(args, "quality_exec_mode", "next_open"),
+        "quality_cost_drag": getattr(args, "quality_cost_drag", 0.0018),
+        "quality_gap_aware": bool(getattr(args, "quality_gap_aware", True)),
+        "quality_weight_mode": getattr(args, "quality_weight_mode", "pnl_mag"),
         "benchmark_code": getattr(args, "benchmark_code", DEFAULT_BENCHMARK_CODE),
         "tp_atr_mult": getattr(args, "tp_atr_mult", 3.5),
         "sl_atr_mult": getattr(args, "sl_atr_mult", 2.1),
@@ -1065,6 +1091,10 @@ def parse_args():
     parser.add_argument("--stability-window-mode", choices=["any", "all"], default="any", help="多个稳定性窗口同时配置时，any 表示任一满足即关闭，all 表示全部满足才关闭。")
     parser.add_argument("--quality-horizon-bars", type=int, default=24, help="quality 任务中，观察后续 N 根30M K线（默认24≈3交易日）。")
     parser.add_argument("--quality-mode", choices=["fixed", "atr", "excess_atr"], default="fixed", help="quality 屏障模式：fixed=固定止盈止损(默认) / atr=波动率自适应 / excess_atr=ATR自适应+相对基准超额收益。")
+    parser.add_argument("--quality-exec-mode", choices=["same_close", "next_open"], default="next_open", help="quality 入场撮合口径：next_open(默认，一买消除次根开盘跳空偏差) / same_close。")
+    parser.add_argument("--quality-cost-drag", type=float, default=0.0018, help="quality 标签扣减的双边交易成本与滑点，默认 0.0018 (18bps)。")
+    parser.add_argument("--quality-gap-aware", action=argparse.BooleanOptionalAction, default=True, help="quality 标签是否按真实开盘跳空价计入止盈/止损R倍数。")
+    parser.add_argument("--quality-weight-mode", choices=["none", "pnl_mag"], default="pnl_mag", help="quality 样本权重：pnl_mag=同类均衡跳空/收益幅度加权(默认) / none。")
     parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE, help="excess_atr 模式的基准指数代码，默认 000300.SH。")
     parser.add_argument("--tp-atr-mult", type=float, default=3.5, help="atr/excess_atr 止盈 ATR 倍数，默认 3.5。")
     parser.add_argument("--sl-atr-mult", type=float, default=2.1, help="atr/excess_atr 止损 ATR 倍数，默认 2.1。")
@@ -1125,6 +1155,9 @@ if __name__ == "__main__":
         args.benchmark_code,
         args.tp_atr_mult,
         args.sl_atr_mult,
+        args.quality_exec_mode,
+        args.quality_cost_drag,
+        args.quality_gap_aware,
     )
     if not samples:
         raise ValueError(f"没有生成任何确认{bi_name}样本，请检查数据源连接、股票代码、时间范围或稳定性观察窗口。")
@@ -1151,6 +1184,7 @@ if __name__ == "__main__":
         args.label_task,
         model_type=args.model_type,
         calibration=args.calibration,
+        sample_weight_mode=args.quality_weight_mode,
     )
     if args.label_task == "quality":
         label_source = "as_of_replay_triple_barrier"
@@ -1204,6 +1238,7 @@ if __name__ == "__main__":
             model_type=args.model_type,
             calibration=args.calibration,
             keep_pseudo_features=args.keep_pseudo_features,
+            sample_weight_mode=args.quality_weight_mode,
         )
 
     x_test_eval = build_matrix(test_samples, feature_meta)

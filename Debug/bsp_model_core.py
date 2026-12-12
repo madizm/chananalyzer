@@ -61,6 +61,71 @@ RF_MODEL_PARAMS: Dict[str, Any] = {
 
 SUPPORTED_MODEL_TYPES = ("hgb", "rf", "lgbm")
 SUPPORTED_CALIBRATIONS = ("none", "platt", "isotonic")
+SUPPORTED_SAMPLE_WEIGHT_MODES = ("none", "pnl_mag")
+
+
+def compute_quality_sample_weights(
+    samples: Sequence[Any],
+    mode: str = "none",
+    *,
+    gap_loss_mult: float = 1.5,
+    timeout_floor: float = 0.35,
+) -> Optional[np.ndarray]:
+    """Compute class-balanced sample weights emphasizing large gains and overnight gap losses.
+
+    Normalizes weights within each class (`y==1` and `y==0`) to mean `1.0` so class prior
+    probabilities and calibration remain unbiased while tree splits prioritize separating
+    high-R winners from severe overnight gap-stop losses over near-zero noisy timeouts.
+    """
+    if mode not in SUPPORTED_SAMPLE_WEIGHT_MODES:
+        raise ValueError(f"Unsupported sample_weight_mode: {mode}")
+    if mode == "none" or not samples:
+        return None
+
+    y = np.asarray([int(getattr(s, "label", 0)) for s in samples], dtype=np.int64)
+    weights = np.ones(len(samples), dtype=np.float64)
+
+    for idx, sample in enumerate(samples):
+        r_mult = getattr(sample, "r_multiple", None)
+        if r_mult is None:
+            ret = getattr(sample, "realized_return", None)
+            sl = float(getattr(sample, "eff_stop_loss", None) or 0.03)
+            r_mult = (float(ret) / max(sl, 1e-7)) if ret is not None else (1.5 if y[idx] == 1 else -1.0)
+        else:
+            r_mult = float(r_mult)
+
+        if y[idx] == 1:
+            weights[idx] = float(min(3.0, max(1.0, 1.0 + 0.35 * max(0.0, r_mult - 1.0))))
+        else:
+            reason = str(getattr(sample, "exit_reason", "") or "")
+            if "stop_loss" in reason or r_mult <= -0.95:
+                weights[idx] = float(min(3.5, 1.0 + gap_loss_mult * max(0.0, abs(r_mult) - 1.0)))
+            else:
+                # Near-zero timeouts carry lower signal-to-noise than decisive stop-losses
+                weights[idx] = float(min(1.0, max(timeout_floor, timeout_floor + 0.65 * abs(r_mult))))
+
+    for cls in (0, 1):
+        mask = y == cls
+        if mask.any():
+            mean_w = float(weights[mask].mean())
+            if mean_w > 1e-12:
+                weights[mask] /= mean_w
+    return weights
+
+
+def fit_estimator_with_weights(
+    model: Any,
+    x_train: Sequence,
+    y_train: Sequence,
+    sample_weight: Optional[np.ndarray],
+) -> Any:
+    """Fit classifier with optional sample_weight across HGB, Pipeline(RF), LGBM, and calibrated wrappers."""
+    if sample_weight is None:
+        return model.fit(x_train, y_train)
+    if isinstance(model, Pipeline):
+        last_name = model.steps[-1][0]
+        return model.fit(x_train, y_train, **{f"{last_name}__sample_weight": sample_weight})
+    return model.fit(x_train, y_train, sample_weight=sample_weight)
 
 
 def _safe_logit(probs: np.ndarray, eps: float = 1e-6) -> np.ndarray:

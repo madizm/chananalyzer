@@ -610,6 +610,7 @@ def collect_bsp_stability_samples_for_code(
 
 
 SUPPORTED_QUALITY_MODES = ("fixed", "atr", "excess_atr")
+SUPPORTED_QUALITY_EXEC_MODES = ("same_close", "next_open")
 
 
 @dataclass
@@ -623,6 +624,12 @@ class PendingQualitySample:
     eff_take_profit: float = 0.05
     eff_stop_loss: float = 0.03
     benchmark_entry_price: Optional[float] = None
+    exec_mode: str = "same_close"
+    entry_pending: bool = False
+    entry_date: Optional[str] = None
+    entry_klu_idx: Optional[int] = None
+    cost_drag: float = 0.0
+    gap_aware: bool = False
     max_gain: float = 0.0
     max_drawdown: float = 0.0
     bars_elapsed: int = 0
@@ -658,6 +665,25 @@ def resolve_quality_barriers(
     return eff_tp, eff_sl
 
 
+def _is_flat_limit_move(
+    *,
+    bar_open: Optional[float],
+    bar_high: float,
+    bar_low: float,
+    bar_close: float,
+    prev_bar_close: Optional[float],
+    limit_move_pct: float,
+    direction: int,
+) -> bool:
+    if prev_bar_close is None or prev_bar_close <= 0:
+        return False
+    if abs(bar_high - bar_low) > 1e-8:
+        return False
+    ref_close = float(bar_close)
+    ret = (ref_close - float(prev_bar_close)) / float(prev_bar_close)
+    return (ret >= limit_move_pct) if direction > 0 else (ret <= -limit_move_pct)
+
+
 def evaluate_quality_step(
     *,
     pending: PendingQualitySample,
@@ -670,11 +696,42 @@ def evaluate_quality_step(
     enforce_t1: bool,
     quality_mode: str,
     benchmark_close: Optional[float] = None,
+    bar_open: Optional[float] = None,
+    prev_bar_close: Optional[float] = None,
+    limit_move_pct: float = 0.095,
 ) -> Optional[Dict[str, object]]:
     """Advance one bar of Triple-Barrier tracking; returns closure dict when closed else None."""
     if decision_klu_idx <= pending.decision_klu_idx:
         return None
-    pending.bars_elapsed = decision_klu_idx - pending.decision_klu_idx
+
+    # For next_open execution, enter on the opening of the bar strictly after signal decision.
+    if pending.entry_pending:
+        if bar_open is None or bar_open <= 0:
+            return {"drop": True}
+        entry_dir = 1 if pending.target_is_buy else -1
+        if _is_flat_limit_move(
+            bar_open=bar_open,
+            bar_high=bar_high,
+            bar_low=bar_low,
+            bar_close=bar_close,
+            prev_bar_close=prev_bar_close,
+            limit_move_pct=limit_move_pct,
+            direction=entry_dir,
+        ):
+            return {"drop": True}
+        pending.entry_price = float(bar_open)
+        pending.sample.entry_price = float(bar_open)
+        pending.entry_date = current_date
+        pending.entry_klu_idx = decision_klu_idx
+        pending.entry_pending = False
+        pending.benchmark_entry_price = benchmark_close
+        pending.bars_elapsed = 0
+        # Under A-share T+1 (buy) or waiting for post-entry bars, cannot exit immediately on entry fill bar.
+        return None
+
+    ref_entry_idx = pending.entry_klu_idx if pending.entry_klu_idx is not None else pending.decision_klu_idx
+    ref_entry_date = pending.entry_date if pending.entry_date is not None else pending.decision_date
+    pending.bars_elapsed = decision_klu_idx - ref_entry_idx
     entry_p = pending.entry_price
     if entry_p <= 0:
         return {"drop": True}
@@ -683,10 +740,12 @@ def evaluate_quality_step(
         bar_gain = (bar_high - entry_p) / entry_p
         bar_dd = (bar_low - entry_p) / entry_p
         close_ret = (bar_close - entry_p) / entry_p
+        gap_ret = ((float(bar_open) - entry_p) / entry_p) if (bar_open is not None and bar_open > 0) else None
     else:
         bar_gain = (entry_p - bar_low) / entry_p
         bar_dd = (entry_p - bar_high) / entry_p
         close_ret = (entry_p - bar_close) / entry_p
+        gap_ret = ((entry_p - float(bar_open)) / entry_p) if (bar_open is not None and bar_open > 0) else None
 
     bench_ret = 0.0
     if (
@@ -702,11 +761,24 @@ def evaluate_quality_step(
     eval_gain = bar_gain - bench_ret if use_excess else bar_gain
     eval_dd = bar_dd - bench_ret if use_excess else bar_dd
     eval_close = close_ret - bench_ret if use_excess else close_ret
+    eval_gap = (gap_ret - bench_ret) if (gap_ret is not None and use_excess) else gap_ret
 
     pending.max_gain = max(pending.max_gain, eval_gain)
     pending.max_drawdown = min(pending.max_drawdown, eval_dd)
 
-    can_exit = (not enforce_t1) or (not pending.target_is_buy) or (current_date > pending.decision_date)
+    can_exit = (not enforce_t1) or (not pending.target_is_buy) or (current_date > ref_entry_date)
+    exit_dir = -1 if pending.target_is_buy else 1
+    if can_exit and _is_flat_limit_move(
+        bar_open=bar_open,
+        bar_high=bar_high,
+        bar_low=bar_low,
+        bar_close=bar_close,
+        prev_bar_close=prev_bar_close,
+        limit_move_pct=limit_move_pct,
+        direction=exit_dir,
+    ):
+        can_exit = False
+
     eff_tp = pending.eff_take_profit
     eff_sl = pending.eff_stop_loss
     hit_tp = can_exit and eval_gain >= eff_tp
@@ -718,20 +790,35 @@ def evaluate_quality_step(
     realized_abs: Optional[float] = None
 
     if hit_sl and hit_tp:
-        exit_reason = "quality_stop_loss_ambiguous"
+        if pending.gap_aware and eval_gap is not None and eval_gap <= -eff_sl:
+            exit_reason = "quality_stop_loss_gap"
+            realized_metric = float(eval_gap)
+            realized_abs = float(gap_ret) if gap_ret is not None else -eff_sl
+        else:
+            exit_reason = "quality_stop_loss_ambiguous"
+            realized_metric = -eff_sl
+            realized_abs = (-eff_sl + bench_ret) if use_excess else -eff_sl
         label = 0
-        realized_metric = -eff_sl
-        realized_abs = (-eff_sl + bench_ret) if use_excess else -eff_sl
     elif hit_sl:
-        exit_reason = "quality_stop_loss"
+        if pending.gap_aware and eval_gap is not None and eval_gap <= -eff_sl:
+            exit_reason = "quality_stop_loss_gap"
+            realized_metric = float(eval_gap)
+            realized_abs = float(gap_ret) if gap_ret is not None else -eff_sl
+        else:
+            exit_reason = "quality_stop_loss"
+            realized_metric = -eff_sl
+            realized_abs = (-eff_sl + bench_ret) if use_excess else -eff_sl
         label = 0
-        realized_metric = -eff_sl
-        realized_abs = (-eff_sl + bench_ret) if use_excess else -eff_sl
     elif hit_tp:
-        exit_reason = "quality_take_profit"
+        if pending.gap_aware and eval_gap is not None and eval_gap >= eff_tp:
+            exit_reason = "quality_take_profit_gap"
+            realized_metric = float(eval_gap)
+            realized_abs = float(gap_ret) if gap_ret is not None else eff_tp
+        else:
+            exit_reason = "quality_take_profit"
+            realized_metric = eff_tp
+            realized_abs = (eff_tp + bench_ret) if use_excess else eff_tp
         label = 1
-        realized_metric = eff_tp
-        realized_abs = (eff_tp + bench_ret) if use_excess else eff_tp
     elif pending.bars_elapsed >= horizon_bars and can_exit:
         exit_reason = "quality_horizon_timeout"
         label = 0
@@ -741,16 +828,19 @@ def evaluate_quality_step(
     if label is None:
         return None
 
-    excess_ret = float(realized_abs) - bench_ret if not use_excess else float(realized_metric)
-    r_multiple = float(realized_metric) / max(eff_sl, 1e-7)
+    cost_drag = float(pending.cost_drag)
+    net_abs = float(realized_abs) - cost_drag
+    net_metric = float(realized_metric) - cost_drag
+    excess_ret = net_abs - bench_ret if not use_excess else net_metric
+    r_multiple = net_metric / max(eff_sl, 1e-7)
     return {
         "drop": False,
         "label": label,
         "exit_reason": exit_reason,
-        "realized_return": float(realized_abs),
+        "realized_return": net_abs,
         "excess_return": float(excess_ret),
         "r_multiple": float(r_multiple),
-        "forward_return": float(close_ret),
+        "forward_return": float(close_ret - cost_drag),
         "max_gain": float(pending.max_gain),
         "max_drawdown": float(pending.max_drawdown),
         "eff_take_profit": float(eff_tp),
@@ -776,6 +866,9 @@ def collect_bsp_quality_samples_for_code(
     benchmark_code: str = DEFAULT_BENCHMARK_CODE,
     tp_atr_mult: float = 3.5,
     sl_atr_mult: float = 2.1,
+    exec_mode: str = "same_close",
+    cost_drag: float = 0.0,
+    gap_aware: bool = False,
 ) -> Tuple[str, List[SignalSample]]:
     """Collect point-in-time Triple-Barrier trade quality samples for confirmed BSPs.
 
@@ -794,6 +887,8 @@ def collect_bsp_quality_samples_for_code(
         raise ValueError("take_profit 和 stop_loss 必须大于 0")
     if quality_mode not in SUPPORTED_QUALITY_MODES:
         raise ValueError(f"不支持的 quality_mode: {quality_mode}，可选 {SUPPORTED_QUALITY_MODES}")
+    if exec_mode not in SUPPORTED_QUALITY_EXEC_MODES:
+        raise ValueError(f"不支持的 exec_mode: {exec_mode}，可选 {SUPPORTED_QUALITY_EXEC_MODES}")
 
     benchmark_store = get_benchmark_bar_store(benchmark_code) if benchmark_code else None
     parent_dates, parent_context_by_date = build_parent_level_context(code, begin_time, end_time)
@@ -814,9 +909,11 @@ def collect_bsp_quality_samples_for_code(
         decision_klu_idx = int(decision_klu.idx)
         decision_time = ctime_to_str(decision_klu.time)
         current_date = _date_part(decision_time)
+        bar_open = float(decision_klu.open)
         bar_high = float(decision_klu.high)
         bar_low = float(decision_klu.low)
         bar_close = float(decision_klu.close)
+        prev_bar_close = float(final_klus[-2].close) if len(final_klus) >= 2 else None
         bench_close = benchmark_store.get_close(decision_time) if benchmark_store is not None else None
 
         # 1. Update open quality tracking windows using the newly arrived bar.
@@ -824,9 +921,11 @@ def collect_bsp_quality_samples_for_code(
         for pending_key, pending in pending_by_key.items():
             outcome = evaluate_quality_step(
                 pending=pending,
+                bar_open=bar_open,
                 bar_high=bar_high,
                 bar_low=bar_low,
                 bar_close=bar_close,
+                prev_bar_close=prev_bar_close,
                 current_date=current_date,
                 decision_klu_idx=decision_klu_idx,
                 horizon_bars=horizon_bars,
@@ -962,6 +1061,12 @@ def collect_bsp_quality_samples_for_code(
                 eff_take_profit=eff_tp,
                 eff_stop_loss=eff_sl,
                 benchmark_entry_price=bench_close,
+                exec_mode=exec_mode,
+                entry_pending=(exec_mode == "next_open"),
+                entry_date=current_date if exec_mode == "same_close" else None,
+                entry_klu_idx=decision_klu_idx if exec_mode == "same_close" else None,
+                cost_drag=float(cost_drag),
+                gap_aware=bool(gap_aware),
             )
             seen_keys.add(key)
 

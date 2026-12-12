@@ -181,6 +181,15 @@ def resolve_effective_barriers(universe: str, take_profit: Optional[float], stop
     )
 
 
+def resolve_effective_quality_exec_mode(group: str, requested_mode: str) -> str:
+    """Resolve `auto` execution mode: `next_open` for 1st BSP, `same_close` for 2nd/3rd."""
+    if requested_mode == "auto":
+        return "next_open" if group == "first" else "same_close"
+    if requested_mode not in {"same_close", "next_open"}:
+        raise ValueError(f"不支持的 quality_exec_mode: {requested_mode}")
+    return requested_mode
+
+
 def _fast_industry_codes(kl_type: str, industry: str, db_path: Path = ROOT_DIR / "chan.db") -> List[str]:
     import sqlite3
 
@@ -217,6 +226,9 @@ def _collect_four_tasks_for_code(
     benchmark_code: str = DEFAULT_BENCHMARK_CODE,
     tp_atr_mult: float = 3.5,
     sl_atr_mult: float = 2.1,
+    quality_exec_mode: str = "same_close",
+    quality_cost_drag: float = 0.0018,
+    quality_gap_aware: bool = True,
 ) -> Tuple[str, Dict[Tuple[str, str], List[SignalSample]], Optional[str]]:
     """Single step_load pass collecting (task, side) samples for one stock."""
     buckets: Dict[Tuple[str, str], List[SignalSample]] = {
@@ -255,9 +267,11 @@ def _collect_four_tasks_for_code(
             decision_klu_idx = int(decision_klu.idx)
             decision_time = ctime_to_str(decision_klu.time)
             current_date = _date_part(decision_time)
+            bar_open = float(decision_klu.open)
             bar_high = float(decision_klu.high)
             bar_low = float(decision_klu.low)
             bar_close = float(decision_klu.close)
+            prev_bar_close = float(final_klus[-2].close) if len(final_klus) >= 2 else None
             bench_close = benchmark_store.get_close(decision_time) if benchmark_store is not None else None
 
             pos_by_idx = {int(klu.idx): pos for pos, klu in enumerate(final_klus)}
@@ -335,9 +349,11 @@ def _collect_four_tasks_for_code(
                 for pkey, pending in pending_qual[signal_side].items():
                     outcome = evaluate_quality_step(
                         pending=pending,
+                        bar_open=bar_open,
                         bar_high=bar_high,
                         bar_low=bar_low,
                         bar_close=bar_close,
+                        prev_bar_close=prev_bar_close,
                         current_date=current_date,
                         decision_klu_idx=decision_klu_idx,
                         horizon_bars=quality_horizon_bars,
@@ -498,6 +514,12 @@ def _collect_four_tasks_for_code(
                             eff_take_profit=eff_tp,
                             eff_stop_loss=eff_sl,
                             benchmark_entry_price=bench_close,
+                            exec_mode=quality_exec_mode,
+                            entry_pending=(quality_exec_mode == "next_open"),
+                            entry_date=current_date if quality_exec_mode == "same_close" else None,
+                            entry_klu_idx=decision_klu_idx if quality_exec_mode == "same_close" else None,
+                            cost_drag=float(quality_cost_drag),
+                            gap_aware=bool(quality_gap_aware),
                         )
                         seen_qual[signal_side].add(key)
 
@@ -531,6 +553,9 @@ def _train_and_save(
     label_target_fn = spec["label_target_fn"]
     target_types = sorted(spec["target_types"])
 
+    eff_weight_mode = args.quality_weight_mode if label_task == "quality" else "none"
+    eff_exec_mode = resolve_effective_quality_exec_mode(group, args.quality_exec_mode)
+
     model, metrics, test_prob = train_fn(
         train_samples,
         test_samples,
@@ -542,6 +567,7 @@ def _train_and_save(
         label_task,
         model_type=args.model_type,
         calibration=args.calibration,
+        sample_weight_mode=eff_weight_mode,
     )
 
     label_source = (
@@ -566,6 +592,10 @@ def _train_and_save(
         "stability_window_mode": "any",
         "quality_horizon_bars": args.quality_horizon_bars,
         "quality_mode": args.quality_mode,
+        "quality_exec_mode": eff_exec_mode,
+        "quality_cost_drag": args.quality_cost_drag,
+        "quality_gap_aware": bool(args.quality_gap_aware),
+        "quality_weight_mode": eff_weight_mode,
         "benchmark_code": args.benchmark_code,
         "tp_atr_mult": args.tp_atr_mult,
         "sl_atr_mult": args.sl_atr_mult,
@@ -639,6 +669,7 @@ def _train_and_save(
             model_type=args.model_type,
             calibration=args.calibration,
             keep_pseudo_features=False,
+            sample_weight_mode=eff_weight_mode,
         )
 
     x_test_eval = build_matrix(test_samples, feature_meta)
@@ -680,8 +711,14 @@ def _train_and_save(
 def run_group(group: str, codes: List[str], args) -> List[Dict]:
     base_out = Path(args.output_root)
     workers = args.workers if args.workers > 0 else max(1, min((os.cpu_count() or 4) - 2, 10))
+    eff_exec_mode = resolve_effective_quality_exec_mode(group, args.quality_exec_mode)
     total = len(codes)
-    print(f"\n[{group.upper()}] 开始单次 step_load 采样: codes={total}, workers={workers}", flush=True)
+    print(
+        f"\n[{group.upper()}] 开始单次 step_load 采样: codes={total}, workers={workers}, "
+        f"quality_exec={eff_exec_mode}, cost={args.quality_cost_drag:.4f}, "
+        f"gap_aware={args.quality_gap_aware}, weight={args.quality_weight_mode}",
+        flush=True,
+    )
     t0 = time.time()
 
     all_buckets: Dict[Tuple[str, str], List[SignalSample]] = {
@@ -711,6 +748,9 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
                 args.benchmark_code,
                 args.tp_atr_mult,
                 args.sl_atr_mult,
+                eff_exec_mode,
+                args.quality_cost_drag,
+                args.quality_gap_aware,
             ): code
             for code in codes
         }
@@ -811,6 +851,10 @@ def parse_args():
     parser.add_argument("--stability-bars", type=int, default=16)
     parser.add_argument("--quality-horizon-bars", type=int, default=24)
     parser.add_argument("--quality-mode", choices=["fixed", "atr", "excess_atr"], default="fixed")
+    parser.add_argument("--quality-exec-mode", choices=["auto", "same_close", "next_open"], default="auto", help="auto=一买next_open、二三买same_close。")
+    parser.add_argument("--quality-cost-drag", type=float, default=0.0018)
+    parser.add_argument("--quality-gap-aware", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--quality-weight-mode", choices=["none", "pnl_mag"], default="pnl_mag")
     parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE)
     parser.add_argument("--tp-atr-mult", type=float, default=3.5)
     parser.add_argument("--sl-atr-mult", type=float, default=2.1)

@@ -344,6 +344,9 @@ def collect_confirmed_bi_samples_for_code(
     benchmark_code: str = DEFAULT_BENCHMARK_CODE,
     tp_atr_mult: float = 3.5,
     sl_atr_mult: float = 2.1,
+    quality_exec_mode: str = "same_close",
+    quality_cost_drag: float = 0.0018,
+    quality_gap_aware: bool = True,
 ) -> Tuple[str, List[SignalSample]]:
     def _builder(*args, **kwargs):
         kwargs["include_market_context"] = include_market_context
@@ -368,6 +371,9 @@ def collect_confirmed_bi_samples_for_code(
             benchmark_code=benchmark_code,
             tp_atr_mult=tp_atr_mult,
             sl_atr_mult=sl_atr_mult,
+            exec_mode=quality_exec_mode,
+            cost_drag=quality_cost_drag,
+            gap_aware=quality_gap_aware,
         )
     if label_task == "stability":
         if label_mode != "point_in_time":
@@ -495,6 +501,9 @@ def collect_confirmed_bi_samples(
     benchmark_code: str = DEFAULT_BENCHMARK_CODE,
     tp_atr_mult: float = 3.5,
     sl_atr_mult: float = 2.1,
+    quality_exec_mode: str = "same_close",
+    quality_cost_drag: float = 0.0018,
+    quality_gap_aware: bool = True,
 ) -> List[SignalSample]:
     worker_count = resolve_signal_workers(signal_workers, len(codes))
     samples_by_code: Dict[str, List[SignalSample]] = {}
@@ -523,6 +532,9 @@ def collect_confirmed_bi_samples(
                     benchmark_code,
                     tp_atr_mult,
                     sl_atr_mult,
+                    quality_exec_mode,
+                    quality_cost_drag,
+                    quality_gap_aware,
                 )
                 samples_by_code[code] = code_samples
                 print(f"{code}: 确认{bi_name}样本 {len(code_samples)}")
@@ -553,6 +565,9 @@ def collect_confirmed_bi_samples(
                     benchmark_code,
                     tp_atr_mult,
                     sl_atr_mult,
+                    quality_exec_mode,
+                    quality_cost_drag,
+                    quality_gap_aware,
                 ): code
                 for code in codes
             }
@@ -607,6 +622,10 @@ def build_run_config(args, codes: List[str], split_info: Dict[str, str]) -> Dict
         "stability_window_mode": args.stability_window_mode,
         "quality_horizon_bars": getattr(args, "quality_horizon_bars", 24),
         "quality_mode": getattr(args, "quality_mode", "fixed"),
+        "quality_exec_mode": getattr(args, "quality_exec_mode", "same_close"),
+        "quality_cost_drag": getattr(args, "quality_cost_drag", 0.0018),
+        "quality_gap_aware": bool(getattr(args, "quality_gap_aware", True)),
+        "quality_weight_mode": getattr(args, "quality_weight_mode", "pnl_mag"),
         "benchmark_code": getattr(args, "benchmark_code", DEFAULT_BENCHMARK_CODE),
         "tp_atr_mult": getattr(args, "tp_atr_mult", 3.5),
         "sl_atr_mult": getattr(args, "sl_atr_mult", 2.1),
@@ -669,6 +688,10 @@ def parse_args():
     parser.add_argument("--stability-window-mode", choices=["any", "all"], default="any")
     parser.add_argument("--quality-horizon-bars", type=int, default=24)
     parser.add_argument("--quality-mode", choices=["fixed", "atr", "excess_atr"], default="fixed")
+    parser.add_argument("--quality-exec-mode", choices=["same_close", "next_open"], default="same_close")
+    parser.add_argument("--quality-cost-drag", type=float, default=0.0018)
+    parser.add_argument("--quality-gap-aware", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--quality-weight-mode", choices=["none", "pnl_mag"], default="pnl_mag")
     parser.add_argument("--benchmark-code", default=DEFAULT_BENCHMARK_CODE)
     parser.add_argument("--tp-atr-mult", type=float, default=3.5)
     parser.add_argument("--sl-atr-mult", type=float, default=2.1)
@@ -729,6 +752,9 @@ if __name__ == "__main__":
         args.benchmark_code,
         args.tp_atr_mult,
         args.sl_atr_mult,
+        args.quality_exec_mode,
+        args.quality_cost_drag,
+        args.quality_gap_aware,
     )
     if not samples:
         raise ValueError(f"没有生成任何确认{bi_name}样本，请检查数据源连接、股票代码或时间范围。")
@@ -755,6 +781,7 @@ if __name__ == "__main__":
         args.label_task,
         model_type=args.model_type,
         calibration=args.calibration,
+        sample_weight_mode=args.quality_weight_mode,
     )
     run_config = build_run_config(args, codes, split_info)
     metrics.update({
@@ -803,6 +830,7 @@ if __name__ == "__main__":
             model_type=args.model_type,
             calibration=args.calibration,
             keep_pseudo_features=args.keep_pseudo_features,
+            sample_weight_mode=args.quality_weight_mode,
         )
 
     x_test_eval = build_matrix(test_samples, feature_meta)
