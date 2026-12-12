@@ -36,8 +36,9 @@ from Common.ModelUniverse import (
     QUALITY_MODEL_DIRECTORIES,
     TRACKED_INDEX_INDUSTRY,
     TRACKED_INDEX_UNIVERSE,
+    resolve_quality_blend_specs,
 )
-from Debug.bsp_model_core import explain_single_prediction
+from Debug.bsp_model_core import BlendedBinaryClassifier, explain_single_prediction
 from Debug.strategy_demo7 import (
     ALL_BSP_TYPES,
     CHILD_DB_KL_TYPE,
@@ -88,7 +89,8 @@ class BspProbabilityScanConfig:
 
 _MODEL_BUNDLE_CACHE: Dict[Path, Tuple[object, Dict[str, int]]] = {}
 _MODEL_EXTRAS_CACHE: Dict[Path, Tuple[Optional[Dict[str, float]], Tuple[str, ...]]] = {}
-_OPTIONAL_QUALITY_CACHE: Dict[Path, Optional[Tuple[object, Dict[str, int], str]]] = {}
+_BLEND_EXTRAS_CACHE: Dict[str, Tuple[Optional[Dict[str, float]], Tuple[str, ...]]] = {}
+_OPTIONAL_QUALITY_CACHE: Dict[Tuple[str, ...], Optional[Tuple[object, Dict[str, int], str]]] = {}
 
 
 def _load_model_extras(model_dir: Path, feature_meta: Dict[str, int]) -> Tuple[Optional[Dict[str, float]], Tuple[str, ...]]:
@@ -154,36 +156,83 @@ def load_optional_quality_bundles(
     universe: str = EQUITY_UNIVERSE,
     quality_buy_model_dir: Optional[str] = None,
     quality_sell_model_dir: Optional[str] = None,
+    model_root: Optional[Path] = None,
 ) -> Dict[str, Tuple[object, Dict[str, int], str]]:
-    """Load optional Triple-Barrier quality models when present on disk."""
+    """Load optional Triple-Barrier quality models (with automatic all+top800 blend when available)."""
     bundles: Dict[str, Tuple[object, Dict[str, int], str]] = {}
-    dir_map = QUALITY_MODEL_DIRECTORIES.get(universe, {})
+    base_model_root = Path(model_root) if model_root is not None else (ROOT_DIR / "Debug" / "model_output")
     explicit = {"buy": quality_buy_model_dir, "sell": quality_sell_model_dir}
+
     for side in signal_sides:
         raw_dir = explicit.get(side)
         if raw_dir:
-            model_dir = Path(raw_dir)
+            component_specs: List[Tuple[Path, float]] = [(Path(raw_dir), 1.0)]
         else:
-            dir_name = dir_map.get((target_group, side))
-            if not dir_name:
+            specs = resolve_quality_blend_specs(universe, target_group, side)
+            if not specs:
                 continue
-            model_dir = ROOT_DIR / "Debug" / "model_output" / dir_name
-        resolved = model_dir.resolve()
-        if resolved in _OPTIONAL_QUALITY_CACHE:
-            cached = _OPTIONAL_QUALITY_CACHE[resolved]
+            component_specs = [(base_model_root / dir_name, weight) for dir_name, weight in specs]
+
+        cache_key = tuple(f"{p.resolve()}:{w:.4f}" for p, w in component_specs)
+        if cache_key in _OPTIONAL_QUALITY_CACHE:
+            cached = _OPTIONAL_QUALITY_CACHE[cache_key]
             if cached is not None:
                 bundles[side] = cached
             continue
-        if not (model_dir / "model.pkl").exists() or not (model_dir / "feature.meta.json").exists():
-            _OPTIONAL_QUALITY_CACHE[resolved] = None
+
+        loaded_parts: List[Tuple[Path, float, object, Dict[str, int]]] = []
+        for model_dir, weight in component_specs:
+            if not (model_dir / "model.pkl").exists() or not (model_dir / "feature.meta.json").exists():
+                continue
+            try:
+                model, feature_meta = load_model_bundle(model_dir)
+                loaded_parts.append((model_dir, float(weight), model, feature_meta))
+            except Exception:
+                continue
+
+        if not loaded_parts:
+            _OPTIONAL_QUALITY_CACHE[cache_key] = None
             continue
-        try:
-            model, feature_meta = load_model_bundle(model_dir)
-            entry = (model, feature_meta, str(model_dir))
-            _OPTIONAL_QUALITY_CACHE[resolved] = entry
-            bundles[side] = entry
-        except Exception:
-            _OPTIONAL_QUALITY_CACHE[resolved] = None
+
+        if len(loaded_parts) == 1:
+            m_dir, _w, model, feature_meta = loaded_parts[0]
+            entry = (model, feature_meta, str(m_dir))
+        else:
+            all_feat_names = sorted({name for part in loaded_parts for name in part[3]})
+            unified_meta = {name: idx for idx, name in enumerate(all_feat_names)}
+            members = [(part[2], part[1], part[3]) for part in loaded_parts]
+            blended_model = BlendedBinaryClassifier(
+                members,
+                unified_feature_meta=unified_meta,
+                member_labels=[part[0].name for part in loaded_parts],
+            )
+            blend_key = "+".join(str(part[0]) for part in loaded_parts)
+            # Build blended extras (baseline + interleaved top features) for local occlusion attribution
+            merged_baseline: Dict[str, float] = {}
+            member_tops: List[Tuple[str, ...]] = []
+            for part in reversed(loaded_parts):
+                b, _tf = _load_model_extras(part[0], part[3])
+                if b:
+                    merged_baseline.update(b)
+            for part in loaded_parts:
+                _b, tf = _load_model_extras(part[0], part[3])
+                member_tops.append(tf)
+            merged_top: List[str] = []
+            seen_top = set()
+            for rank_i in range(25):
+                for tf in member_tops:
+                    if rank_i < len(tf) and tf[rank_i] not in seen_top and tf[rank_i] in unified_meta:
+                        seen_top.add(tf[rank_i])
+                        merged_top.append(tf[rank_i])
+                        if len(merged_top) >= 25:
+                            break
+                if len(merged_top) >= 25:
+                    break
+            _BLEND_EXTRAS_CACHE[blend_key] = (merged_baseline or None, tuple(merged_top))
+            entry = (blended_model, unified_meta, blend_key)
+
+        _OPTIONAL_QUALITY_CACHE[cache_key] = entry
+        bundles[side] = entry
     return bundles
 
 
@@ -237,7 +286,10 @@ def _explain_with_model(
 ) -> Optional[Dict[str, List[Dict]]]:
     if not model_dir:
         return None
-    baseline, top_features = _load_model_extras(Path(model_dir), feature_meta)
+    if model_dir in _BLEND_EXTRAS_CACHE:
+        baseline, top_features = _BLEND_EXTRAS_CACHE[model_dir]
+    else:
+        baseline, top_features = _load_model_extras(Path(model_dir), feature_meta)
     if not baseline:
         return None
     candidates = top_features or tuple(sorted(feature_meta)[:25])

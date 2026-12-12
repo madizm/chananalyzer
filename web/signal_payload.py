@@ -861,6 +861,18 @@ def build_signal_dashboard(
     summary_payload["avg_composite"] = _avg_optional(all_signals, "composite_score")
     summary_payload["liquidity_universe_size"] = liquidity_universe_size
     summary_payload["quality_top_pct_cutoff"] = round(effective_side_cutoff, 4) if effective_side_cutoff is not None else None
+    try:
+        from Common.ModelUniverse import EQUITY_UNIVERSE, resolve_quality_blend_specs
+
+        active_universe = str(selected_run.get("universe") or EQUITY_UNIVERSE)
+        specs = resolve_quality_blend_specs(active_universe, active_group, "buy")
+        avail = [d for d, _w in specs if (ROOT_DIR / "Debug" / "model_output" / d / "model.pkl").exists()]
+        if len(avail) > 1:
+            summary_payload["quality_model_tag"] = "全A+Top800集成"
+        elif len(avail) == 1:
+            summary_payload["quality_model_tag"] = "全A质量模型"
+    except Exception:
+        pass
 
     return {
         "available": True,

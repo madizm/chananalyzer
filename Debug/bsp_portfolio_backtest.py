@@ -27,6 +27,7 @@ from Common.ModelUniverse import (
     EQUITY_UNIVERSE,
     MODEL_DIRECTORIES,
     QUALITY_MODEL_DIRECTORIES,
+    resolve_quality_blend_specs,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -1168,13 +1169,17 @@ def load_oos_candidates_from_models(
     sides: Tuple[str, ...] = ("buy", "sell"),
     common_start_time: Optional[str] = None,
     common_end_time: Optional[str] = None,
+    use_quality_blend: bool = True,
 ) -> Tuple[List[SignalCandidate], Optional[str], Optional[str]]:
     """Load strictly out-of-sample (time-split test) dual-target scored BSP candidates.
 
     Aligns each stability `samples.csv` with its paired quality `samples.csv` using
     `(code, decision_time, bi_begin_time, bi_end_time, bi_direction)`. When
-    `common_start_time` is omitted, defaults to the max split_time across loaded groups
-    so all groups share an identical OOS comparison calendar.
+    `use_quality_blend=True` and companion quality models declared in
+    `QUALITY_BLEND_MODELS` exist under `model_root`, blends their OOS quality scores
+    using the configured weights. When `common_start_time` is omitted, defaults to
+    the max split_time across loaded groups so all groups share an identical OOS
+    comparison calendar.
     """
     stab_dirs = MODEL_DIRECTORIES[universe]
     qual_dirs = QUALITY_MODEL_DIRECTORIES[universe]
@@ -1201,6 +1206,40 @@ def load_oos_candidates_from_models(
             group_split_times.append(_norm_bar_time(q_df["open_time"].min()))
             s_df = s_df.drop_duplicates(subset=_ALIGN_KEY_COLS)
             q_df = q_df.drop_duplicates(subset=_ALIGN_KEY_COLS)
+
+            if use_quality_blend:
+                blend_specs = resolve_quality_blend_specs(universe, grp, side)
+                if len(blend_specs) > 1:
+                    available_parts: List[Tuple[pd.DataFrame, float]] = []
+                    for comp_dir_name, comp_weight in blend_specs:
+                        comp_csv = Path(model_root) / comp_dir_name / "samples.csv"
+                        if not comp_csv.exists():
+                            continue
+                        cdf = pd.read_csv(comp_csv, dtype={"code": str})
+                        cdf = cdf[cdf["score"].notna()].drop_duplicates(subset=_ALIGN_KEY_COLS)
+                        if not cdf.empty:
+                            available_parts.append((cdf, float(comp_weight)))
+                    if len(available_parts) > 1:
+                        total_w = sum(w for _, w in available_parts)
+                        base_df = q_df[[*_ALIGN_KEY_COLS, "open_time", "entry_price"]].copy()
+                        acc_df = base_df.copy()
+                        acc_df["_w_sum"] = 0.0
+                        acc_df["_score_acc"] = 0.0
+                        for comp_df, comp_w in available_parts:
+                            w_norm = comp_w / total_w
+                            joined = pd.merge(
+                                base_df[_ALIGN_KEY_COLS],
+                                comp_df[[*_ALIGN_KEY_COLS, "score"]],
+                                on=_ALIGN_KEY_COLS,
+                                how="left",
+                            )["score"]
+                            valid_mask = joined.notna()
+                            acc_df.loc[valid_mask, "_score_acc"] += w_norm * joined[valid_mask].astype(float)
+                            acc_df.loc[valid_mask, "_w_sum"] += w_norm
+                        valid_rows = acc_df["_w_sum"] > 0.0
+                        q_df = acc_df[valid_rows].copy()
+                        q_df["score"] = q_df["_score_acc"] / q_df["_w_sum"]
+
             merged = pd.merge(
                 q_df[[*_ALIGN_KEY_COLS, "open_time", "entry_price", "score"]],
                 s_df[[*_ALIGN_KEY_COLS, "score"]],

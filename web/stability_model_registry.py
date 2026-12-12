@@ -14,8 +14,9 @@ from Common.ModelUniverse import (
     QUALITY_MODEL_DIRECTORIES,
     TRACKED_INDEX_INDUSTRY,
     TRACKED_INDEX_UNIVERSE,
+    resolve_quality_blend_specs,
 )
-from Debug.bsp_model_core import explain_single_prediction
+from Debug.bsp_model_core import BlendedBinaryClassifier, explain_single_prediction
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -222,6 +223,24 @@ class StabilityModelRegistry:
         probabilities = [float(item[positive_index]) for item in raw_probabilities]
         return StabilityPrediction(probabilities=probabilities, model=loaded.descriptor)
 
+    def _load_single_quality_component(
+        self,
+        model_dir: Path,
+    ) -> tuple[Any, dict[str, int], dict[str, Any], dict[str, float] | None, tuple[str, ...]] | None:
+        if not (model_dir / "model.pkl").exists() or not (model_dir / "feature.meta.json").exists():
+            return None
+        with (model_dir / "model.pkl").open("rb") as fid:
+            estimator = pickle.load(fid)
+        with (model_dir / "feature.meta.json").open("r", encoding="utf-8") as fid:
+            feature_meta = {str(k): int(v) for k, v in json.load(fid).items()}
+        metrics: dict[str, Any] = {}
+        if (model_dir / "metrics.json").exists():
+            with (model_dir / "metrics.json").open("r", encoding="utf-8") as fid:
+                metrics = json.load(fid)
+        baseline = self._load_optional_baseline(model_dir)
+        top_features = self._load_optional_top_features(model_dir, feature_meta)
+        return estimator, feature_meta, metrics, baseline, top_features
+
     def _load_quality_model(
         self,
         universe: str,
@@ -232,23 +251,27 @@ class StabilityModelRegistry:
         if cache_key in self._quality_model_cache:
             return self._quality_model_cache[cache_key]
 
-        directory_name = QUALITY_MODEL_DIRECTORIES.get(universe, {}).get((label_group, signal_side))
-        if not directory_name:
+        specs = resolve_quality_blend_specs(universe, label_group, signal_side)
+        if not specs:
             self._quality_model_cache[cache_key] = None
             return None
-        model_dir = self.root_dir / "Debug" / "model_output" / directory_name
-        if not (model_dir / "model.pkl").exists() or not (model_dir / "feature.meta.json").exists():
-            self._quality_model_cache[cache_key] = None
-            return None
+
+        loaded_parts: list[tuple[Path, float, Any, dict[str, int], dict[str, Any], dict[str, float] | None, tuple[str, ...]]] = []
         try:
-            with (model_dir / "model.pkl").open("rb") as fid:
-                estimator = pickle.load(fid)
-            with (model_dir / "feature.meta.json").open("r", encoding="utf-8") as fid:
-                feature_meta = {str(k): int(v) for k, v in json.load(fid).items()}
-            metrics = {}
-            if (model_dir / "metrics.json").exists():
-                with (model_dir / "metrics.json").open("r", encoding="utf-8") as fid:
-                    metrics = json.load(fid)
+            for dir_name, weight in specs:
+                model_dir = self.root_dir / "Debug" / "model_output" / dir_name
+                comp = self._load_single_quality_component(model_dir)
+                if comp is not None:
+                    loaded_parts.append((model_dir, float(weight), *comp))
+        except Exception:
+            loaded_parts = []
+
+        if not loaded_parts:
+            self._quality_model_cache[cache_key] = None
+            return None
+
+        if len(loaded_parts) == 1:
+            model_dir, _w, estimator, feature_meta, metrics, baseline, top_features = loaded_parts[0]
             run_config = metrics.get("run_config") or {}
             test_auc = self._optional_float(metrics.get("test_auc"))
             descriptor = StabilityModelDescriptor(
@@ -273,11 +296,68 @@ class StabilityModelRegistry:
                 estimator=estimator,
                 feature_meta=feature_meta,
                 descriptor=descriptor,
-                feature_baseline=self._load_optional_baseline(model_dir),
-                top_features=self._load_optional_top_features(model_dir, feature_meta),
+                feature_baseline=baseline,
+                top_features=top_features,
             )
-        except Exception:
-            loaded = None
+        else:
+            all_feat_names = sorted({name for part in loaded_parts for name in part[3]})
+            unified_meta = {name: idx for idx, name in enumerate(all_feat_names)}
+            members = [(part[2], part[1], part[3]) for part in loaded_parts]
+            member_names = [part[0].name for part in loaded_parts]
+            estimator = BlendedBinaryClassifier(
+                members,
+                unified_feature_meta=unified_meta,
+                member_labels=member_names,
+            )
+            # Merge baselines (prefer primary member, fill missing from companions)
+            merged_baseline: dict[str, float] = {}
+            for part in reversed(loaded_parts):
+                if part[5]:
+                    merged_baseline.update(part[5])
+            # Interleave top features from all members so attributions cover both full-A and Top800 drivers
+            merged_top: list[str] = []
+            seen_top: set[str] = set()
+            for rank_i in range(25):
+                for part in loaded_parts:
+                    tf = part[6]
+                    if rank_i < len(tf) and tf[rank_i] not in seen_top and tf[rank_i] in unified_meta:
+                        seen_top.add(tf[rank_i])
+                        merged_top.append(tf[rank_i])
+                        if len(merged_top) >= 25:
+                            break
+                if len(merged_top) >= 25:
+                    break
+
+            primary_dir, _w0, _e0, _fm0, primary_metrics, _b0, _tf0 = loaded_parts[0]
+            run_config = primary_metrics.get("run_config") or {}
+            test_auc = self._optional_float(primary_metrics.get("test_auc"))
+            rel_dirs = "+".join(str(part[0].relative_to(self.root_dir)) for part in loaded_parts)
+            descriptor = StabilityModelDescriptor(
+                universe=universe,
+                label_group=label_group,
+                signal_side=signal_side,
+                model_dir=rel_dirs,
+                stability_bars=int(run_config.get("quality_horizon_bars") or 24),
+                code_count=int(run_config.get("code_count") or 0),
+                data_end=str(run_config.get("end_time") or ""),
+                test_auc=test_auc,
+                average_precision=self._optional_float(primary_metrics.get("test_average_precision")),
+                positive_rate=self._optional_float(primary_metrics.get("test_positive_rate")),
+                quality_status=self._quality_status(test_auc),
+                brier_score=self._optional_float(primary_metrics.get("test_brier_score")),
+                ece=self._optional_float(primary_metrics.get("test_ece")),
+                daily_cs_auc=self._optional_float(primary_metrics.get("test_daily_cs_auc")),
+                model_type="hgb_blend(all+top800)",
+                calibration=str(primary_metrics.get("calibration") or (run_config.get("model") or {}).get("calibration") or "") or None,
+            )
+            loaded = _LoadedModel(
+                estimator=estimator,
+                feature_meta=unified_meta,
+                descriptor=descriptor,
+                feature_baseline=merged_baseline or None,
+                top_features=tuple(merged_top),
+            )
+
         self._quality_model_cache[cache_key] = loaded
         return loaded
 

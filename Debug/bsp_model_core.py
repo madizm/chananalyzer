@@ -232,6 +232,77 @@ class TimeCalibratedClassifier(ClassifierMixin, BaseEstimator):
         return (self.predict_proba(X)[:, 1] >= 0.5).astype(np.int64)
 
 
+class BlendedBinaryClassifier(ClassifierMixin, BaseEstimator):
+    """Weighted probability ensemble over multiple binary classifiers.
+
+    Each member can carry its own `feature_meta` mapping; incoming rows ordered by
+    `unified_feature_meta` are projected into each member's column layout automatically.
+    Fully compatible with `predict_proba`, `classes_`, and `explain_single_prediction`.
+    """
+
+    def __init__(
+        self,
+        members: Sequence[Tuple[Any, float, Optional[Dict[str, int]]]],
+        unified_feature_meta: Optional[Dict[str, int]] = None,
+        member_labels: Optional[Sequence[str]] = None,
+    ):
+        if not members:
+            raise ValueError("BlendedBinaryClassifier requires at least one member")
+        raw_weights = [float(w) for _, w, _ in members]
+        total_w = sum(w for w in raw_weights if w > 0)
+        if total_w <= 0:
+            raise ValueError("BlendedBinaryClassifier weights must sum to > 0")
+        self.members = [(est, float(w) / total_w, meta) for est, w, meta in members]
+        self.unified_feature_meta = dict(unified_feature_meta) if unified_feature_meta is not None else None
+        self.member_labels = tuple(member_labels) if member_labels is not None else ()
+        self.classes_: np.ndarray = np.array([0, 1], dtype=np.int64)
+        self._col_maps: List[Optional[np.ndarray]] = self._build_col_maps()
+
+    def _build_col_maps(self) -> List[Optional[np.ndarray]]:
+        if self.unified_feature_meta is None:
+            return [None for _ in self.members]
+        maps: List[Optional[np.ndarray]] = []
+        for _, _, m_meta in self.members:
+            if m_meta is None or m_meta == self.unified_feature_meta:
+                maps.append(None)
+                continue
+            n_m = len(m_meta)
+            idx_map = np.full(n_m, -1, dtype=np.int64)
+            for feat_name, m_idx in m_meta.items():
+                u_idx = self.unified_feature_meta.get(feat_name)
+                if u_idx is not None and 0 <= int(m_idx) < n_m:
+                    idx_map[int(m_idx)] = int(u_idx)
+            maps.append(idx_map)
+        return maps
+
+    def _project(self, X_arr: np.ndarray, col_map: Optional[np.ndarray]) -> np.ndarray:
+        if col_map is None:
+            return X_arr
+        n_rows = X_arr.shape[0]
+        out = np.full((n_rows, len(col_map)), np.nan, dtype=np.float64)
+        valid = col_map >= 0
+        if np.any(valid):
+            out[:, valid] = X_arr[:, col_map[valid]]
+        return out
+
+    def predict_proba(self, X: Sequence) -> np.ndarray:
+        X_arr = np.asarray(X, dtype=np.float64)
+        if X_arr.ndim == 1:
+            X_arr = X_arr.reshape(1, -1)
+        blended_pos = np.zeros(X_arr.shape[0], dtype=np.float64)
+        for (est, weight, _), col_map in zip(self.members, self._col_maps):
+            X_sub = self._project(X_arr, col_map)
+            raw = np.asarray(est.predict_proba(X_sub), dtype=np.float64)
+            classes = list(getattr(est, "classes_", [0, 1]))
+            pos_idx = classes.index(1) if 1 in classes else 1
+            blended_pos += weight * raw[:, pos_idx]
+        blended_pos = np.clip(blended_pos, 0.0, 1.0)
+        return np.column_stack([1.0 - blended_pos, blended_pos])
+
+    def predict(self, X: Sequence) -> np.ndarray:
+        return (self.predict_proba(X)[:, 1] >= 0.5).astype(np.int64)
+
+
 def get_model_params(
     model_type: str = "hgb",
     calibration: str = "none",

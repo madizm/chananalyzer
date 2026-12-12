@@ -32,6 +32,10 @@ from Common.ModelUniverse import (
     TRACKED_INDEX_INDUSTRY,
     TRACKED_INDEX_UNIVERSE,
 )
+from Debug.bsp_liquidity_pool import (
+    CausalLiquidityUniverse,
+    filter_samples_by_causal_liquidity,
+)
 from Debug.bsp_market_context import DEFAULT_BENCHMARK_CODE, get_benchmark_bar_store
 from Debug.bsp_model_core import (
     build_clean_feature_meta,
@@ -596,6 +600,8 @@ def _train_and_save(
         "quality_cost_drag": args.quality_cost_drag,
         "quality_gap_aware": bool(args.quality_gap_aware),
         "quality_weight_mode": eff_weight_mode,
+        "liquidity_top_n": getattr(args, "liquidity_top_n", None),
+        "liquidity_lookback_days": int(getattr(args, "liquidity_lookback_days", 20)),
         "benchmark_code": args.benchmark_code,
         "tp_atr_mult": args.tp_atr_mult,
         "sl_atr_mult": args.sl_atr_mult,
@@ -778,10 +784,42 @@ def run_group(group: str, codes: List[str], args) -> List[Dict]:
         for key in all_buckets:
             all_buckets[key].extend(b[key])
 
+    liquidity_top_n = getattr(args, "liquidity_top_n", None)
+    liquidity_lookback_days = int(getattr(args, "liquidity_lookback_days", 20))
+    liq_universe = None
+    if liquidity_top_n is not None and int(liquidity_top_n) > 0:
+        all_dates = {
+            str(getattr(s, "decision_time", None) or getattr(s, "open_time", ""))[:10]
+            for bucket in all_buckets.values()
+            for s in bucket
+        }
+        liq_universe = CausalLiquidityUniverse.from_db(
+            all_dates,
+            lookback_days=liquidity_lookback_days,
+        )
+        print(
+            f"[{group.upper()}] 启用因果 T-1 流动性池过滤: Top{liquidity_top_n} "
+            f"(lookback={liquidity_lookback_days}D, dates={len(all_dates)})",
+            flush=True,
+        )
+
+    tasks_arg = str(getattr(args, "tasks", "both") or "both").strip().lower()
+    target_tasks = ("stability", "quality") if tasks_arg == "both" else tuple(
+        t.strip() for t in tasks_arg.split(",") if t.strip() in {"stability", "quality"}
+    )
+
     summaries = []
-    for label_task in ("stability", "quality"):
+    for label_task in target_tasks:
         for signal_side in ("buy", "sell"):
             samples = all_buckets[(label_task, signal_side)]
+            if liq_universe is not None and liquidity_top_n is not None and int(liquidity_top_n) > 0:
+                raw_cnt = len(samples)
+                samples = filter_samples_by_causal_liquidity(samples, liq_universe, int(liquidity_top_n))
+                print(
+                    f"[{group.upper()}] {label_task}/{signal_side} 因果Top{liquidity_top_n}过滤: "
+                    f"{raw_cnt} -> {len(samples)} 样本",
+                    flush=True,
+                )
             model_dir_name = resolve_output_dir_name(args.universe, group, label_task, signal_side)
             out_dir = base_out / model_dir_name
             print(
@@ -864,6 +902,9 @@ def parse_args():
     parser.add_argument("--calibration", choices=["none", "platt", "isotonic"], default="none")
     parser.add_argument("--with-market-context", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--walk-forward", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--tasks", default="both", help="训练任务：both(默认)、stability、quality。")
+    parser.add_argument("--liquidity-top-n", type=int, default=None, help="可选：仅用因果T-1流动性TopN大盘池样本训练（如 800 或 300）。")
+    parser.add_argument("--liquidity-lookback-days", type=int, default=20, help="因果T-1流动性均额回看交易日数，默认 20。")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--output-root", default="Debug/model_output")
     return parser.parse_args()

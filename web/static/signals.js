@@ -205,7 +205,8 @@ function renderSummary(data) {
   const summary = data.summary || {};
   const run = data.selected_run || {};
   const filters = data.filters || {};
-  const modelText = `${summary.model_name || run.model_name || '-'} / ${targetGroupLabel(summary.target_group || run.target_group)}`;
+  const qualityTag = summary.quality_model_tag ? ` · ${summary.quality_model_tag}` : '';
+  const modelText = `${summary.model_name || run.model_name || '-'} / ${targetGroupLabel(summary.target_group || run.target_group)}${qualityTag}`;
   const poolLabel = filters.liquidity_pool === 'top300'
     ? 'Top300大盘'
     : (filters.liquidity_pool === 'top800' ? 'Top800中大盘' : '全A');
