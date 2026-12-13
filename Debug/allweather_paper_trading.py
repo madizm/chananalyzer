@@ -15,13 +15,14 @@ Tracks the 5 validated 9-year multi-cycle Cross-Asset All-Weather strategies in 
      biweekly 10D rebalance).
      (9Y verified: +11.13%/yr, MDD -6.11%, Sharpe +1.783, Excess Sharpe +1.429, 9/9 positive years)
   4. `aw_global_chan_b7`:
-     Global Chan Grand Synthesis (`B7+ = DualEngineA + Weekly Top-Divergence Bond-Switch`):
-     Upgrades A-share sleeve to Dual-Engine (`75% MultiMom + 25% Weekly Bottom-Div>=0.35`) and wraps B7
-     with causal Weekly Top-Divergence (`wk_top_div_deg >= 0.55` -> trim 40% to 10Y Treasury).
-     (9Y verified: Sharpe +1.820, Excess Sharpe +1.432, MDD -7.33%, worstYr +4.6%, P(Sh>Orig)=97.5%)
+     Global Chan Grand Synthesis v2 (`B7+ v2 = Breadth-Adaptive DualA + WkTop55 + 26-Sector Breadth Shield`):
+     Upgrades A-share sleeve to Breadth-Adaptive Dual-Engine (`w_left = clip(1.5 * pct_wk_bot_div, 0, 40%)`,
+     zero idle cash drag) and wraps B7 with causal Weekly Top-Divergence (`wk_top_div_deg >= 0.55` -> trim 40%)
+     + 26-Sector Cross-Sectional Breadth Shield (`pct_wk_top_div >= 20%` -> trim 40%, `pct_wk_below_zd >= 50%` -> trim 35%).
+     (9Y verified: Ann +10.75%, Sharpe +1.870, Excess Sharpe +1.487, H1/H2 +1.61/+2.10, P(Sh>Orig)=99.3%)
   5. `aw_domestic_chan_a6`:
-     Domestic Chan Grand Synthesis (`A6+ = DualEngineA + Gold + Bond_10Y + MA60 + WkTop55`, zero QDII):
-     (9Y verified: Sharpe +1.617, Excess Sharpe +1.270, MDD -6.50%, Calmar 1.57, P(Sh>Orig)=97.6%)
+     Domestic Chan Grand Synthesis v2 (`A6+ v2 = AdaptDual + Gold + Bond_10Y + MA60 + WkTop55 + BrTopZS`, zero QDII):
+     (9Y verified: Ann +10.82%, MDD -7.41%, Sharpe +1.666, Excess Sharpe +1.329, worstYr +6.4%, P(Sh>Orig)=98.7%)
 
 Persists idempotently across 3 dedicated SQLite tables in `chan.db`:
   `aw_paper_accounts`, `aw_paper_rebalances`, `aw_paper_daily_nav`.
@@ -38,6 +39,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from Debug.bsp_portfolio_backtest import DEFAULT_DB_PATH
+from Debug.chan_breadth import (
+    build_breadth_adaptive_dual_nav,
+    compute_cross_sectional_chan_breadth,
+    make_breadth_enhanced_allweather_fn,
+)
 from Debug.chan_macro_structure import compute_causal_weekly_and_dayseg_signals
 from Debug.chan_nested_allweather import (
     build_nested_wk_bot_div_matrices,
@@ -63,6 +69,7 @@ from Debug.etf_rotation import (
 SLEEVE_ETF_META: Dict[str, Tuple[str, str]] = {
     "A_Sector_5T": ("A股行业轮动", "5-Tranche MultiMom+InvVol (穿透底层26行业ETF)"),
     "A_Dual_5T": ("A股缠论双擎", "75%右侧MultiMom + 25%左侧周线底背离 (穿透底层ETF)"),
+    "A_Adapt_5T": ("A股自适应双擎", "右侧MultiMom + 26行业周底背离宽度自适应左翼 (穿透底层ETF)"),
     "US_SP500": ("513500.SH", "标普500ETF"),
     "Gold": ("518880.SH", "黄金ETF"),
     "Bond_10Y": ("511260.SH", "10年国债ETF"),
@@ -143,16 +150,17 @@ DEFAULT_AW_PAPER_ACCOUNTS: Tuple[Dict[str, Any], ...] = (
     },
     {
         "id": "aw_global_chan_b7",
-        "name": "全球缠论终极全天候 B7+ (双擎A股+标普+黄金+周顶背离切债)",
+        "name": "全球缠论终极全天候 B7+ v2 (自适应双擎+周顶背离+26行业宽度切债)",
         "description": (
-            "9年缠论终极合体冠军（同起点对比原版B7：夏普+1.72→+1.82/超额夏普+1.43/MDD-7.33%/最差年+4.6%/H2夏普+2.02/P(Sh>Orig)=97.5%）："
-            "A股权益升级为双擎（75%右侧MultiMom + 25%左侧周线连续底背离>=0.35），同时对A股/标普/黄金叠加周线连续顶背离>=0.55自动切40%至10年国债。"
+            "9年方向5终极合体冠军（零名义收益折损：年化+10.75%/夏普+1.870/超额夏普+1.487/最差年+4.3%/H2夏普+2.10/P(Sh>Orig)=99.3%）："
+            "A股升级为26行业宽度自适应双擎（w_left=clip(1.5×周底背离宽度,0,40%)），顶层叠加单资产周顶背离>=0.55切债 + "
+            "26行业横截面周顶背离>=20%/破周中枢下沿>=50%双护盾切入10年国债。"
         ),
         "initial_capital": 1_000_000.0,
         "config": {
-            "mode": "chan_trend_risk_parity",
-            "sleeves": ["A_Dual_5T", "US_SP500", "Gold", "Bond_10Y"],
-            "offensive_sleeves": ["A_Dual_5T", "US_SP500", "Gold"],
+            "mode": "chan_breadth_trend_rp",
+            "sleeves": ["A_Adapt_5T", "US_SP500", "Gold", "Bond_10Y"],
+            "offensive_sleeves": ["A_Adapt_5T", "US_SP500", "Gold"],
             "safe_haven_sleeve": "Bond_10Y",
             "max_weight_by_sleeve": {"Bond_10Y": 0.40},
             "vol_window": 60,
@@ -160,24 +168,29 @@ DEFAULT_AW_PAPER_ACCOUNTS: Tuple[Dict[str, Any], ...] = (
             "rebalance_freq_days": 10,
             "min_rebalance_drift": 0.02,
             "one_way_cost": 0.00045,
-            "dual_left_weight": 0.25,
+            "dual_adaptive_scale": 1.5,
+            "dual_adaptive_max_left": 0.40,
             "wk_bot_div_thr": 0.35,
             "wk_top_div_thr": 0.55,
             "wk_top_trim_frac": 0.40,
+            "breadth_top_thr": 0.20,
+            "breadth_top_trim": 0.40,
+            "breadth_zs_below_thr": 0.50,
+            "breadth_zs_trim": 0.35,
         },
     },
     {
         "id": "aw_domestic_chan_a6",
-        "name": "国内缠论终极全天候 A6+ (双擎A股+黄金+周顶背离切债·零QDII)",
+        "name": "国内缠论终极全天候 A6+ v2 (自适应双擎+黄金+宽度切债·零QDII)",
         "description": (
-            "9年纯国内缠论终极合体（零美股/零QDII溢价；同起点对比原版A6：夏普+1.51→+1.62/超额夏普+1.27/MDD-6.50%/Calmar1.57/P(Sh>Orig)=97.6%）："
-            "100%国内场内ETF，融合双擎A股（75%动量+25%周线底背离）+ 黄金 + 10年国债MA60趋势防守 + 周线连续顶背离>=0.55切债。"
+            "9年纯国内方向5终极合体（零美股/零QDII溢价：年化+10.82%/MDD-7.41%/夏普+1.666/超额夏普+1.329/最差年+6.4%/P(Sh>Orig)=98.7%）："
+            "100%国内场内ETF，融合26行业宽度自适应双擎A股 + 黄金 + 10年国债MA60趋势防守 + 周顶背离与横截面宽度双护盾切债。"
         ),
         "initial_capital": 1_000_000.0,
         "config": {
-            "mode": "chan_trend_risk_parity",
-            "sleeves": ["A_Dual_5T", "Gold", "Bond_10Y"],
-            "offensive_sleeves": ["A_Dual_5T", "Gold"],
+            "mode": "chan_breadth_trend_rp",
+            "sleeves": ["A_Adapt_5T", "Gold", "Bond_10Y"],
+            "offensive_sleeves": ["A_Adapt_5T", "Gold"],
             "safe_haven_sleeve": "Bond_10Y",
             "max_weight_by_sleeve": {"Bond_10Y": 0.45},
             "vol_window": 60,
@@ -185,10 +198,15 @@ DEFAULT_AW_PAPER_ACCOUNTS: Tuple[Dict[str, Any], ...] = (
             "rebalance_freq_days": 10,
             "min_rebalance_drift": 0.02,
             "one_way_cost": 0.00045,
-            "dual_left_weight": 0.25,
+            "dual_adaptive_scale": 1.5,
+            "dual_adaptive_max_left": 0.40,
             "wk_bot_div_thr": 0.35,
             "wk_top_div_thr": 0.55,
             "wk_top_trim_frac": 0.40,
+            "breadth_top_thr": 0.20,
+            "breadth_top_trim": 0.40,
+            "breadth_zs_below_thr": 0.50,
+            "breadth_zs_trim": 0.35,
         },
     },
 )
@@ -319,6 +337,43 @@ def reset_aw_paper_account(account_id: str, *, db_path: Path = DEFAULT_DB_PATH) 
         conn.commit()
 
 
+def migrate_aw_chan_accounts_to_v2(*, db_path: Path = DEFAULT_DB_PATH) -> List[str]:
+    """Upgrade existing v1 `aw_global_chan_b7` / `aw_domestic_chan_a6` accounts to Direction 5 v2 & reset cleanly."""
+    init_default_aw_paper_accounts(db_path=db_path)
+    spec_map = {str(s["id"]): s for s in DEFAULT_AW_PAPER_ACCOUNTS if str(s["id"]) in ("aw_global_chan_b7", "aw_domestic_chan_a6")}
+    upgraded: List[str] = []
+    now = _now_iso()
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_aw_paper_tables(conn)
+        for aid, spec in spec_map.items():
+            row = conn.execute("SELECT config_json FROM aw_paper_accounts WHERE id = ?", (aid,)).fetchone()
+            if row is None:
+                continue
+            cur_cfg = json.loads(row["config_json"] or "{}")
+            if cur_cfg.get("mode") == "chan_breadth_trend_rp" and "A_Adapt_5T" in (cur_cfg.get("sleeves") or []):
+                continue
+            conn.execute(
+                """
+                UPDATE aw_paper_accounts
+                SET name = ?, description = ?, config_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(spec["name"]),
+                    str(spec["description"]),
+                    json.dumps(spec["config"], ensure_ascii=False),
+                    now,
+                    aid,
+                ),
+            )
+            upgraded.append(aid)
+        conn.commit()
+    for aid in upgraded:
+        reset_aw_paper_account(aid, db_path=db_path)
+    return upgraded
+
+
 def _nav_map_to_bars(nav_map: Dict[str, float]) -> List[DailyBar]:
     dates = sorted(nav_map.keys())
     return [
@@ -338,11 +393,12 @@ def _build_weight_fn_for_config(
     vol_maps: Dict[str, Dict[str, float]],
     trend_maps: Dict[str, Dict[str, bool]],
     macro_sigs_by_sleeve: Optional[Dict[str, Dict[str, Dict[str, float]]]] = None,
+    breadth_by_date: Optional[Dict[str, Dict[str, float]]] = None,
 ):
     mode = str(cfg.get("mode") or "risk_parity")
     sleeves = list(cfg.get("sleeves") or ["A_Sector_5T", "Gold", "Bond_10Y"])
     caps = dict(cfg.get("max_weight_by_sleeve") or {})
-    if mode in ("trend_risk_parity", "chan_trend_risk_parity"):
+    if mode in ("trend_risk_parity", "chan_trend_risk_parity", "chan_breadth_trend_rp"):
         safe = str(cfg.get("safe_haven_sleeve") or "Bond_10Y")
         offensive = list(cfg.get("offensive_sleeves") or [s for s in sleeves if s != safe])
         base_fn = make_trend_protected_risk_parity_fn(
@@ -352,8 +408,8 @@ def _build_weight_fn_for_config(
             full_trend_ok=trend_maps,
             max_safe_base_weight=float(caps.get(safe, 0.40)),
         )
-        if mode == "chan_trend_risk_parity":
-            return make_chan_top_div_allweather_fn(
+        if mode in ("chan_trend_risk_parity", "chan_breadth_trend_rp"):
+            fn = make_chan_top_div_allweather_fn(
                 base_weight_fn=base_fn,
                 offensive_sleeves=offensive,
                 safe_haven_sleeve=safe,
@@ -362,6 +418,19 @@ def _build_weight_fn_for_config(
                 trim_frac=float(cfg.get("wk_top_trim_frac", 0.40)),
                 require_daily_confirm=False,
             )
+            if mode == "chan_breadth_trend_rp":
+                a_sl = next((s for s in offensive if s in ("A_Adapt_5T", "A_Dual_5T", "A_Sector_5T")), offensive[0])
+                fn = make_breadth_enhanced_allweather_fn(
+                    base_weight_fn=fn,
+                    a_share_sleeve=a_sl,
+                    safe_haven_sleeve=safe,
+                    breadth_by_date=breadth_by_date or {},
+                    top_breadth_thr=float(cfg.get("breadth_top_thr", 0.20)),
+                    trim_frac=float(cfg.get("breadth_top_trim", 0.40)),
+                    zs_below_thr=float(cfg.get("breadth_zs_below_thr", 0.50)),
+                    zs_trim_frac=float(cfg.get("breadth_zs_trim", 0.35)),
+                )
+            return fn
         return base_fn
     return make_causal_risk_parity_fn(
         sleeves=sleeves,
@@ -377,18 +446,21 @@ def build_all_sleeve_context(
     tail_days: int = 360,
     include_chan_dual: bool = True,
     dual_left_weight: float = 0.25,
+    dual_adaptive_scale: float = 1.5,
+    dual_adaptive_max_left: float = 0.40,
     wk_bot_div_thr: float = 0.35,
 ) -> Tuple[
     Dict[str, Dict[str, float]],
     Dict[str, Dict[str, Dict[str, float]]],
     List[Dict[str, Any]],
+    Dict[str, Dict[str, float]],
 ]:
-    """Build strictly causal NAV maps (`A_Sector_5T`, `A_Dual_5T`, cross-asset ETFs), weekly Chan signals, and left-side contrarian holdings."""
+    """Build strictly causal NAV maps (`A_Sector_5T`, `A_Dual_5T`, `A_Adapt_5T`, cross-asset ETFs), weekly Chan signals, contrarian holdings, and 26-sector breadth."""
     all_idx_bars, names_map = load_tracked_index_daily_bars(codes=None, db_path=db_path)
     cur_sec_bars = {c: all_idx_bars[c] for c in CURATED_SECTOR_POOL if c in all_idx_bars}
     bench_bars = all_idx_bars.get("000300.SH", [])
     if not cur_sec_bars or not bench_bars:
-        return {}, {}, []
+        return {}, {}, [], {}
 
     raw_dates = sorted(b.date for b in bench_bars)
     if up_to_date:
@@ -397,7 +469,7 @@ def build_all_sleeve_context(
         cur_sec_bars = {c: [b for b in bl if b.date <= end_d] for c, bl in cur_sec_bars.items()}
         bench_bars = [b for b in bench_bars if b.date <= end_d]
     if len(raw_dates) < 60:
-        return {}, {}, []
+        return {}, {}, [], {}
 
     # When computing weekly Chan signals, keep ~550+ trading days (~2.2y) so weekly MACD & bi are fully converged
     min_hist = max(550, int(tail_days) + 180) if include_chan_dual else max(120, int(tail_days))
@@ -429,6 +501,7 @@ def build_all_sleeve_context(
 
     macro_sigs: Dict[str, Dict[str, Dict[str, float]]] = {}
     dual_left_holdings: List[Dict[str, Any]] = []
+    breadth_by_date: Dict[str, Dict[str, float]] = {}
 
     if include_chan_dual and len(eval_dates) >= 90:
         chan_bar_start = raw_dates[max(0, sim_start_idx - 200)]
@@ -437,6 +510,11 @@ def build_all_sleeve_context(
             sub_bl = [b for b in bl if b.date >= chan_bar_start]
             if len(sub_bl) >= 60:
                 sec_sigs[c] = compute_causal_weekly_and_dayseg_signals(sub_bl)
+
+        breadth_by_date = compute_cross_sectional_chan_breadth(
+            sec_sigs, div_thr=wk_bot_div_thr, min_active_sectors=min(10, max(1, len(sec_sigs)))
+        )
+
         sc_b, ab_b, v_b = build_nested_wk_bot_div_matrices(
             cur_sec_bars, sec_sigs, nest_mode="raw", wk_div_thr=wk_bot_div_thr
         )
@@ -453,12 +531,26 @@ def build_all_sleeve_context(
         if len(cd) >= 2:
             m_map = out["A_Sector_5T"]
             r_map = dict(zip(bot_5t["common_dates"], bot_5t["nav"]))
-            mr = np.diff([m_map[d] for d in cd]) / np.array([m_map[d] for d in cd[:-1]])
-            rr = np.diff([r_map[d] for d in cd]) / np.array([r_map[d] for d in cd[:-1]])
+            mm_seq = np.array([m_map[d] for d in cd], dtype=np.float64)
+            bot_seq = np.array([r_map[d] for d in cd], dtype=np.float64)
+            mr = np.diff(mm_seq) / mm_seq[:-1]
+            rr = np.diff(bot_seq) / bot_seq[:-1]
             w_l = float(dual_left_weight)
             bl_rets = (1.0 - w_l) * mr + w_l * rr
             bl_nav = np.concatenate([[1.0], np.cumprod(1.0 + bl_rets)])
             out["A_Dual_5T"] = {d: float(bl_nav[i]) for i, d in enumerate(cd)}
+
+            adapt_nav, _, _ = build_breadth_adaptive_dual_nav(
+                common_dates=cd,
+                mm_nav=mm_seq,
+                bot_nav=bot_seq,
+                breadth_by_date=breadth_by_date,
+                scale_mult=float(dual_adaptive_scale),
+                max_left_weight=float(dual_adaptive_max_left),
+                min_left_weight=0.0,
+                one_way_cost=0.00045,
+            )
+            out["A_Adapt_5T"] = {d: float(adapt_nav[i]) for i, d in enumerate(cd)}
 
             latest_d = cd[-1]
             for c, wt in (bot_5t.get("latest_holdings_weights") or {}).items():
@@ -475,8 +567,9 @@ def build_all_sleeve_context(
                     }
                 )
 
-            # Macro weekly top-divergence signals for A_Dual_5T, US_SP500, Gold (using >=650 trading days for warm weekly bi/MACD)
+            # Macro weekly top-divergence signals for A_Dual_5T, A_Adapt_5T, US_SP500, Gold
             macro_sigs["A_Dual_5T"] = compute_causal_weekly_and_dayseg_signals(_nav_map_to_bars(out["A_Dual_5T"]))
+            macro_sigs["A_Adapt_5T"] = compute_causal_weekly_and_dayseg_signals(_nav_map_to_bars(out["A_Adapt_5T"]))
             for sleeve in ("US_SP500", "Gold"):
                 code = SLEEVE_DB_CODES[sleeve]
                 blist = cross_bars.get(code, [])
@@ -486,7 +579,7 @@ def build_all_sleeve_context(
                 if len(blist) >= 60:
                     macro_sigs[sleeve] = compute_causal_weekly_and_dayseg_signals(blist[-max(700, len(cd) + 200):])
 
-    return out, macro_sigs, dual_left_holdings
+    return out, macro_sigs, dual_left_holdings, breadth_by_date
 
 
 def build_all_sleeve_nav_maps(
@@ -496,8 +589,8 @@ def build_all_sleeve_nav_maps(
     tail_days: int = 360,
     include_chan_dual: bool = True,
 ) -> Dict[str, Dict[str, float]]:
-    """Build strictly causal daily NAV maps for `A_Sector_5T` (+ `A_Dual_5T`) + all cross-asset ETFs."""
-    nav_maps, _, _ = build_all_sleeve_context(
+    """Build strictly causal daily NAV maps for `A_Sector_5T` (+ `A_Dual_5T` / `A_Adapt_5T`) + all cross-asset ETFs."""
+    nav_maps, _, _, _ = build_all_sleeve_context(
         db_path=db_path,
         up_to_date=up_to_date,
         tail_days=tail_days,
@@ -521,6 +614,7 @@ def _build_plan_payload(
     wk_top_div_thr: Optional[float] = None,
     dual_left_holdings: Optional[List[Dict[str, Any]]] = None,
     dual_left_weight: Optional[float] = None,
+    chan_breadth_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     all_sleeves = sorted(set(cur_weights.keys()) | set(target_weights.keys()))
     l1_drift = sum(abs(target_weights.get(k, 0.0) - cur_weights.get(k, 0.0)) for k in all_sleeves)
@@ -570,7 +664,9 @@ def _build_plan_payload(
     }
     if dual_left_holdings is not None:
         payload["dual_left_holdings"] = dual_left_holdings
-        payload["dual_left_weight"] = float(dual_left_weight if dual_left_weight is not None else 0.25)
+        payload["dual_left_weight"] = round(float(dual_left_weight if dual_left_weight is not None else 0.25), 4)
+    if chan_breadth_snapshot is not None:
+        payload["chan_breadth"] = chan_breadth_snapshot
     return payload
 
 
@@ -584,6 +680,7 @@ def step_aw_paper_account(
     preloaded_nav_maps: Optional[Dict[str, Dict[str, float]]] = None,
     preloaded_macro_sigs: Optional[Dict[str, Dict[str, Dict[str, float]]]] = None,
     preloaded_dual_left_holdings: Optional[List[Dict[str, Any]]] = None,
+    preloaded_breadth_by_date: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """Incrementally & idempotently step one Cross-Asset All-Weather shadow account to the latest DAY bar."""
     init_default_aw_paper_accounts(db_path=db_path)
@@ -597,18 +694,22 @@ def step_aw_paper_account(
         cfg = json.loads(acc["config_json"])
 
     req_sleeves = list(cfg.get("sleeves") or [])
-    need_chan = (str(cfg.get("mode") or "") == "chan_trend_risk_parity") or ("A_Dual_5T" in req_sleeves)
+    mode_str = str(cfg.get("mode") or "")
+    need_chan = (mode_str in ("chan_trend_risk_parity", "chan_breadth_trend_rp")) or ("A_Dual_5T" in req_sleeves) or ("A_Adapt_5T" in req_sleeves)
     ref_keys = sorted(set(req_sleeves) | {"A_Sector_5T", "CN_CSI300", "Cash_MMF"})
     nav_maps = preloaded_nav_maps
     macro_sigs = preloaded_macro_sigs
     dual_left_holdings = preloaded_dual_left_holdings
+    breadth_by_date = preloaded_breadth_by_date
     if nav_maps is None:
-        nav_maps, macro_sigs, dual_left_holdings = build_all_sleeve_context(
+        nav_maps, macro_sigs, dual_left_holdings, breadth_by_date = build_all_sleeve_context(
             db_path=db_path,
             up_to_date=up_to_date,
             tail_days=max(260, int(default_bootstrap_days) + 140),
             include_chan_dual=need_chan,
             dual_left_weight=float(cfg.get("dual_left_weight", 0.25)),
+            dual_adaptive_scale=float(cfg.get("dual_adaptive_scale", 1.5)),
+            dual_adaptive_max_left=float(cfg.get("dual_adaptive_max_left", 0.40)),
             wk_bot_div_thr=float(cfg.get("wk_bot_div_thr", 0.35)),
         )
     missing = [k for k in req_sleeves if k not in nav_maps]
@@ -666,8 +767,10 @@ def step_aw_paper_account(
             for s in off_sl
             if s in avail_maps
         }
-    w_fn = _build_weight_fn_for_config(cfg, vol_maps, trend_maps, macro_sigs_by_sleeve=macro_sigs)
-    wk_top_thr = float(cfg.get("wk_top_div_thr", 0.55)) if cfg.get("mode") == "chan_trend_risk_parity" else None
+    w_fn = _build_weight_fn_for_config(
+        cfg, vol_maps, trend_maps, macro_sigs_by_sleeve=macro_sigs, breadth_by_date=breadth_by_date
+    )
+    wk_top_thr = float(cfg.get("wk_top_div_thr", 0.55)) if mode_str in ("chan_trend_risk_parity", "chan_breadth_trend_rp") else None
     date_to_cidx = {d: i for i, d in enumerate(common_dates)}
 
     now = _now_iso()
@@ -757,11 +860,15 @@ def step_aw_paper_account(
                                 a.get("sleeve") == k and bool(a.get("wk_top_triggered"))
                                 for a in (pending_plan.get("actions") or [])
                             )
-                            if mode_str == "chan_trend_risk_parity" and self_top_hit and side == "sell":
+                            cb_snap = pending_plan.get("chan_breadth") or {}
+                            br_hit = bool(cb_snap.get("top_breadth_triggered") or cb_snap.get("zs_below_triggered"))
+                            if mode_str in ("chan_trend_risk_parity", "chan_breadth_trend_rp") and self_top_hit and side == "sell":
                                 reason = "周线顶背离降权切债"
-                            elif mode_str == "chan_trend_risk_parity" and k == cfg.get("safe_haven_sleeve") and any_top_hit:
-                                reason = "周线顶背离+趋势切债"
-                            elif mode_str in ("trend_risk_parity", "chan_trend_risk_parity") and k == cfg.get("safe_haven_sleeve"):
+                            elif mode_str == "chan_breadth_trend_rp" and br_hit and k in ("A_Adapt_5T", "A_Dual_5T") and side == "sell":
+                                reason = "26行业缠论宽度护盾切债"
+                            elif mode_str in ("chan_trend_risk_parity", "chan_breadth_trend_rp") and k == cfg.get("safe_haven_sleeve") and (any_top_hit or br_hit):
+                                reason = "周线背离/宽度护盾切债"
+                            elif mode_str in ("trend_risk_parity", "chan_trend_risk_parity", "chan_breadth_trend_rp") and k == cfg.get("safe_haven_sleeve"):
                                 reason = "趋势避险切债"
                             else:
                                 reason = "风险平价定期再平衡"
@@ -817,6 +924,36 @@ def step_aw_paper_account(
             rem = freq - (day_counter % freq) if (day_counter % freq) != 0 else 0
             will_exec = (day_counter % freq == 0)
             tgt_now = w_fn(ci, common_dates, {})
+            has_dual_sleeve = ("A_Dual_5T" in req_sleeves) or ("A_Adapt_5T" in req_sleeves)
+            b_day = (breadth_by_date or {}).get(d)
+            eff_left_w: Optional[float] = None
+            cb_snapshot: Optional[Dict[str, Any]] = None
+            if "A_Adapt_5T" in req_sleeves:
+                sc = float(cfg.get("dual_adaptive_scale", 1.5))
+                mx = float(cfg.get("dual_adaptive_max_left", 0.40))
+                pct_bot = float((b_day or {}).get("pct_wk_bot_div", 0.0))
+                eff_left_w = float(np.clip(sc * pct_bot, 0.0, mx))
+            elif "A_Dual_5T" in req_sleeves:
+                eff_left_w = float(cfg.get("dual_left_weight", 0.25))
+
+            if mode_str == "chan_breadth_trend_rp" and b_day is not None:
+                top_thr = float(cfg.get("breadth_top_thr", 0.20))
+                zs_thr = float(cfg.get("breadth_zs_below_thr", 0.50))
+                cb_snapshot = {
+                    "date": d,
+                    "n_sectors": int(b_day.get("n_sectors", 0)),
+                    "pct_wk_bot_div": round(float(b_day.get("pct_wk_bot_div", 0.0)), 4),
+                    "pct_wk_top_div": round(float(b_day.get("pct_wk_top_div", 0.0)), 4),
+                    "pct_wk_above_zg": round(float(b_day.get("pct_wk_above_zg", 0.0)), 4),
+                    "pct_wk_below_zd": round(float(b_day.get("pct_wk_below_zd", 0.0)), 4),
+                    "net_wk_zs_breadth": round(float(b_day.get("net_wk_zs_breadth", 0.0)), 4),
+                    "adaptive_left_weight": round(float(eff_left_w or 0.0), 4),
+                    "top_breadth_triggered": bool(float(b_day.get("pct_wk_top_div", 0.0)) >= top_thr),
+                    "zs_below_triggered": bool(float(b_day.get("pct_wk_below_zd", 0.0)) >= zs_thr),
+                    "top_breadth_thr": top_thr,
+                    "zs_below_thr": zs_thr,
+                }
+
             pending_plan = _build_plan_payload(
                 signal_date=d,
                 equity=equity,
@@ -829,8 +966,9 @@ def step_aw_paper_account(
                 days_until_rebalance=0 if will_exec else rem,
                 macro_sigs_by_sleeve=macro_sigs if need_chan else None,
                 wk_top_div_thr=wk_top_thr,
-                dual_left_holdings=(dual_left_holdings or []) if "A_Dual_5T" in req_sleeves else None,
-                dual_left_weight=float(cfg.get("dual_left_weight", 0.25)) if "A_Dual_5T" in req_sleeves else None,
+                dual_left_holdings=(dual_left_holdings or []) if has_dual_sleeve else None,
+                dual_left_weight=eff_left_w,
+                chan_breadth_snapshot=cb_snapshot,
             )
 
         conn.execute(
@@ -884,7 +1022,7 @@ def step_all_aw_paper_accounts(
         else:
             acc_ids = [str(r[0]) for r in conn.execute("SELECT id FROM aw_paper_accounts ORDER BY id").fetchall()]
 
-    nav_maps, macro_sigs, dual_left_holdings = build_all_sleeve_context(
+    nav_maps, macro_sigs, dual_left_holdings, breadth_by_date = build_all_sleeve_context(
         db_path=db_path,
         up_to_date=up_to_date,
         tail_days=max(260, int(default_bootstrap_days) + 140),
@@ -900,6 +1038,7 @@ def step_all_aw_paper_accounts(
             preloaded_nav_maps=nav_maps,
             preloaded_macro_sigs=macro_sigs,
             preloaded_dual_left_holdings=dual_left_holdings,
+            preloaded_breadth_by_date=breadth_by_date,
         )
         for aid in acc_ids
     ]

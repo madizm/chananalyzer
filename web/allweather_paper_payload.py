@@ -104,12 +104,12 @@ def _build_lookthrough_etf_allocation(
     db_path: Path,
     pending_plan: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Expand `A_Sector_5T` or `A_Dual_5T` macro weight into real underlying A-share tradable sector ETFs + direct cross-asset ETFs."""
+    """Expand `A_Sector_5T` / `A_Dual_5T` / `A_Adapt_5T` macro weight into real underlying A-share tradable sector ETFs + direct cross-asset ETFs."""
     rows: List[Dict[str, Any]] = []
 
     # Direct non-A-sector ETFs (Gold, 10Y Bond, S&P 500, etc.)
     for sleeve, w in macro_weights.items():
-        if sleeve in ("A_Sector_5T", "A_Dual_5T") or w <= 1e-4:
+        if sleeve in ("A_Sector_5T", "A_Dual_5T", "A_Adapt_5T") or w <= 1e-4:
             continue
         etf_c, etf_n = SLEEVE_ETF_META.get(sleeve, (sleeve, sleeve))
         rows.append(
@@ -125,15 +125,20 @@ def _build_lookthrough_etf_allocation(
             }
         )
 
-    # Expand `A_Sector_5T` or `A_Dual_5T` weight
+    # Expand `A_Sector_5T` / `A_Dual_5T` / `A_Adapt_5T` weight
     a_wt = float(macro_weights.get("A_Sector_5T", 0.0))
     a_dual_wt = float(macro_weights.get("A_Dual_5T", 0.0))
-    is_dual = a_dual_wt > 1e-4
-    eff_a_sleeve = "A_Dual_5T" if is_dual else "A_Sector_5T"
-    eff_a_total = a_dual_wt if is_dual else a_wt
+    a_adapt_wt = float(macro_weights.get("A_Adapt_5T", 0.0))
+    is_adapt = a_adapt_wt > 1e-4
+    is_dual = is_adapt or (a_dual_wt > 1e-4)
+    eff_a_sleeve = "A_Adapt_5T" if is_adapt else ("A_Dual_5T" if a_dual_wt > 1e-4 else "A_Sector_5T")
+    eff_a_total = a_adapt_wt if is_adapt else (a_dual_wt if a_dual_wt > 1e-4 else a_wt)
 
     if eff_a_total > 1e-4:
-        left_frac = float((pending_plan or {}).get("dual_left_weight", 0.25)) if is_dual else 0.0
+        default_lf = 0.0 if is_adapt else 0.25
+        left_frac = float((pending_plan or {}).get("dual_left_weight", default_lf)) if is_dual else 0.0
+        right_pct_i = int(round((1.0 - left_frac) * 100))
+        left_pct_i = int(round(left_frac * 100))
         right_wt = eff_a_total * (1.0 - left_frac)
         left_wt = eff_a_total * left_frac
         cash_total = 0.0
@@ -145,6 +150,7 @@ def _build_lookthrough_etf_allocation(
             include_ranking=False,
         )
         holdings = etf_dash.get("aggregated_holdings") or [] if etf_dash.get("available") else []
+        r_label = f"A股自适应双擎·右侧动量({right_pct_i}%)" if is_adapt else (f"A股双擎·右侧动量({right_pct_i}%)" if is_dual else "A股5份行业轮动穿透")
         if holdings:
             invested_sum = sum(float(h.get("weight") or 0.0) for h in holdings)
             for h in holdings:
@@ -154,7 +160,7 @@ def _build_lookthrough_etf_allocation(
                     continue
                 rows.append(
                     {
-                        "category": "A股双擎·右侧动量(75%)" if is_dual else "A股5份行业轮动穿透",
+                        "category": r_label,
                         "sleeve": eff_a_sleeve,
                         "etf_code": h.get("etf_code") or h.get("code"),
                         "etf_name": h.get("etf_name") or h.get("name"),
@@ -168,7 +174,7 @@ def _build_lookthrough_etf_allocation(
         else:
             rows.append(
                 {
-                    "category": "A股双擎·右侧动量(75%)" if is_dual else "A股5份行业轮动",
+                    "category": r_label,
                     "sleeve": eff_a_sleeve,
                     "etf_code": "A股行业轮动",
                     "etf_name": "请先推进「行业ETF轮动」以穿透成分",
@@ -179,10 +185,11 @@ def _build_lookthrough_etf_allocation(
                 }
             )
 
-        # 2) Left-side 5-Tranche Weekly Bottom-Divergence leg (for `A_Dual_5T`)
+        # 2) Left-side 5-Tranche Weekly Bottom-Divergence leg (for `A_Dual_5T` / `A_Adapt_5T`)
         if is_dual and left_wt > 1e-4:
             left_holdings = (pending_plan or {}).get("dual_left_holdings") or []
             left_invested = 0.0
+            l_label = f"A股自适应双擎·左侧周底背离({left_pct_i}%)" if is_adapt else f"A股双擎·左侧周底背离({left_pct_i}%)"
             for lh in left_holdings:
                 lhw = float(lh.get("weight") or 0.0)
                 left_invested += lhw
@@ -192,8 +199,8 @@ def _build_lookthrough_etf_allocation(
                 div_s = f"周底背离={lh.get('wk_bot_div_deg', 0.0):.2f}"
                 rows.append(
                     {
-                        "category": "A股双擎·左侧周底背离(25%)",
-                        "sleeve": "A_Dual_5T",
+                        "category": l_label,
+                        "sleeve": eff_a_sleeve,
                         "etf_code": lh.get("etf_code") or lh.get("code"),
                         "etf_name": lh.get("etf_name") or lh.get("name"),
                         "underlying_name": f"{lh.get('name')} ({lh.get('code')}, {div_s})",
@@ -327,6 +334,7 @@ def build_aw_paper_dashboard(
         },
         "daily_nav": daily_nav,
         "pending_plan": pending_plan,
+        "chan_breadth": (pending_plan or {}).get("chan_breadth"),
         "lookthrough_etfs": lookthrough,
         "recent_rebalances": recent_rebalances,
     }

@@ -41,9 +41,11 @@ def _make_synthetic_nav_maps(dates: list[str]) -> dict[str, dict[str, float]]:
         nav = np.cumprod(1.0 + rets)
         return {d: float(nav[i]) for i, d in enumerate(dates)}
 
+    a_dual_r = 0.75 * a_r + 0.25 * (0.0004 + rng.normal(0.0, 0.008, size=n))
     return {
         "A_Sector_5T": _to_map(a_r),
-        "A_Dual_5T": _to_map(0.75 * a_r + 0.25 * (0.0004 + rng.normal(0.0, 0.008, size=n))),
+        "A_Dual_5T": _to_map(a_dual_r),
+        "A_Adapt_5T": _to_map(a_dual_r),
         "US_SP500": _to_map(sp_r),
         "Gold": _to_map(g_r),
         "Bond_10Y": _to_map(b_r),
@@ -140,12 +142,23 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
     dates = _make_dates(130)
     nav_maps = _make_synthetic_nav_maps(dates)
 
-    # Inject synthetic macro weekly top-divergence on US_SP500 on the final day (`0.72 >= 0.55`)
+    # Inject synthetic macro weekly top-divergence on US_SP500 + 26-sector breadth on final day
     last_d = dates[-1]
     macro_sigs = {
-        "A_Dual_5T": {d: {"wk_top_div_deg": 0.15} for d in dates},
+        "A_Adapt_5T": {d: {"wk_top_div_deg": 0.15} for d in dates},
         "US_SP500": {d: {"wk_top_div_deg": 0.72 if d == last_d else 0.0} for d in dates},
         "Gold": {d: {"wk_top_div_deg": 0.0} for d in dates},
+    }
+    breadth_by_date = {
+        d: {
+            "n_sectors": 26.0,
+            "pct_wk_bot_div": 0.20 if d == last_d else 0.05,
+            "pct_wk_top_div": 0.25 if d == last_d else 0.05,
+            "pct_wk_above_zg": 0.30,
+            "pct_wk_below_zd": 0.20,
+            "net_wk_zs_breadth": 0.10,
+        }
+        for d in dates
     }
     left_holdings = [
         {
@@ -166,6 +179,7 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
         preloaded_nav_maps=nav_maps,
         preloaded_macro_sigs=macro_sigs,
         preloaded_dual_left_holdings=left_holdings,
+        preloaded_breadth_by_date=breadth_by_date,
     )
     r_a6c = step_aw_paper_account(
         "aw_domestic_chan_a6",
@@ -175,6 +189,7 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
         preloaded_nav_maps=nav_maps,
         preloaded_macro_sigs=macro_sigs,
         preloaded_dual_left_holdings=left_holdings,
+        preloaded_breadth_by_date=breadth_by_date,
     )
     assert r_b7c["days_processed"] == 55
     assert r_a6c["days_processed"] == 55
@@ -199,6 +214,13 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
     assert sp_act["wk_top_triggered"] is True
     assert sum(plan["target_weights"].values()) == pytest.approx(1.0, abs=1e-4)
 
+    # Direction 5 Breadth Thermometer snapshot verified (`1.5 * 0.20 = 0.30` adaptive left weight; `0.25 >= 0.20` triggered)
+    cb = dash["chan_breadth"]
+    assert cb is not None
+    assert cb["adaptive_left_weight"] == pytest.approx(0.30)
+    assert cb["top_breadth_triggered"] is True
+    assert cb["zs_below_triggered"] is False
+
     # Look-through includes the left-side weekly bottom-divergence ETF and sums cleanly to ~1.0
     lt_codes = {r["etf_code"] for r in dash["lookthrough_etfs"]}
     assert "159938.SZ" in lt_codes
@@ -208,5 +230,6 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
 
     md = build_daily_order_sheet_markdown(db_path=db_path, account_id="aw_global_chan_b7", capital=800_000.0)
     assert "周顶背离切债" in md
+    assert "26 行业横截面缠论结构宽度温度计" in md
     assert "159938.SZ" in md
     assert "左侧周线底背离" in md

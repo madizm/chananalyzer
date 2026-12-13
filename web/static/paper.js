@@ -11,6 +11,9 @@ const awNavLegendEl = document.getElementById('aw-nav-legend');
 const awNavChartEl = document.getElementById('aw-nav-chart');
 const awLtMetaEl = document.getElementById('aw-lt-meta');
 const awLtBodyEl = document.getElementById('aw-lt-body');
+const awBreadthPanelEl = document.getElementById('aw-breadth-panel');
+const awBreadthMetaEl = document.getElementById('aw-breadth-meta');
+const awBreadthGridEl = document.getElementById('aw-breadth-grid');
 const awPlanMetaEl = document.getElementById('aw-plan-meta');
 const awPlanBodyEl = document.getElementById('aw-plan-body');
 const awRebMetaEl = document.getElementById('aw-reb-meta');
@@ -785,14 +788,14 @@ function renderAwNavChart(navList) {
 }
 
 function renderAwLookthrough(rows, equity) {
-  awLtMetaEl.textContent = `共 ${rows.length} 只实盘场内 ETF（自动穿透 A 股 5-Tranche / 双擎成分），合计权益 ¥${fmtNum(equity, 0)}`;
+  awLtMetaEl.textContent = `共 ${rows.length} 只实盘场内 ETF（自动穿透 A 股 5-Tranche / 自适应双擎成分），合计权益 ¥${fmtNum(equity, 0)}`;
   if (!rows || !rows.length) {
     awLtBodyEl.innerHTML = '<tr><td colspan="5" class="empty-row">请先推进模拟盘以生成穿透清单。</td></tr>';
     return;
   }
   awLtBodyEl.innerHTML = rows.map(r => {
     const isLeft = String(r.category || '').includes('左侧');
-    const isRight = r.sleeve === 'A_Sector_5T' || (r.sleeve === 'A_Dual_5T' && !isLeft && !String(r.category || '').includes('空仓'));
+    const isRight = r.sleeve === 'A_Sector_5T' || ((r.sleeve === 'A_Dual_5T' || r.sleeve === 'A_Adapt_5T') && !isLeft && !String(r.category || '').includes('空仓'));
     const pillCls = isLeft ? 'warn' : (isRight ? 'ok' : 'muted');
     const catPill = `<span class="pill ${pillCls}">${esc(r.category)}</span>`;
     return `
@@ -805,6 +808,32 @@ function renderAwLookthrough(rows, equity) {
       </tr>
     `;
   }).join('');
+}
+
+function renderAwBreadth(cb) {
+  if (!awBreadthPanelEl) return;
+  if (!cb) {
+    awBreadthPanelEl.style.display = 'none';
+    return;
+  }
+  awBreadthPanelEl.style.display = 'block';
+  const shieldState = (cb.top_breadth_triggered || cb.zs_below_triggered)
+    ? '⚡ 已触发宽度切债护盾'
+    : '✅ 宽度正常（未触发切债护盾）';
+  awBreadthMetaEl.textContent = `截至 ${cb.date || '-'} 收盘 | 统计行业数 ${cb.n_sectors || 26} | ${shieldState}`;
+  const cards = [
+    ['周底背离宽度 → 动态左翼', fmtPct(cb.pct_wk_bot_div), `自适应左翼目标权重: ${fmtPct(cb.adaptive_left_weight)}（1.5×上限40%）`, ''],
+    ['周顶背离宽度 (阈值20%)', fmtPct(cb.pct_wk_top_div), cb.top_breadth_triggered ? '⚡ >=20% 触发A股减权40%切债' : '低于20%过热阈值', cb.top_breadth_triggered ? 'neg-num' : ''],
+    ['破周中枢下沿宽度 (阈值50%)', fmtPct(cb.pct_wk_below_zd), cb.zs_below_triggered ? '⚡ >=50% 触发系统熊市减权35%切债' : '低于50%破位阈值', cb.zs_below_triggered ? 'neg-num' : ''],
+    ['周中枢净宽度 (ZG - ZD)', fmtPct(cb.net_wk_zs_breadth, true), `站上ZG ${fmtPct(cb.pct_wk_above_zg)} · 跌破ZD ${fmtPct(cb.pct_wk_below_zd)}`, toneClass(cb.net_wk_zs_breadth)],
+  ];
+  awBreadthGridEl.innerHTML = cards.map(([label, val, sub, cls]) => `
+    <div class="kpi">
+      <div class="kpi-label">${label}</div>
+      <div class="kpi-value ${cls}">${val}</div>
+      <div class="kpi-sub">${sub}</div>
+    </div>
+  `).join('');
 }
 
 function renderAwPlan(plan) {
@@ -880,6 +909,7 @@ async function loadAwDashboard() {
   renderAwKpis(data.selected_account);
   renderAwNavChart(data.daily_nav || []);
   renderAwLookthrough(data.lookthrough_etfs || [], (data.selected_account.kpis || {}).equity || 0);
+  renderAwBreadth(data.chan_breadth || null);
   renderAwPlan(data.pending_plan);
   renderAwRebalances(data.recent_rebalances || []);
 }

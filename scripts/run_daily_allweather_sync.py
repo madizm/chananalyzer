@@ -168,18 +168,41 @@ def build_daily_order_sheet_markdown(
             f"**{act['target_weight']:.1%}** | {act['delta_weight']:+.1%} | {vol_s} | {ma_s} |"
         )
 
-    # Underlying A-share 5-Tranche tomorrow open action (supports both `A_Sector_5T` and `A_Dual_5T`)
-    etf_plan = etf_dash.get("pending_plan") if etf_dash.get("available") else None
-    tw_map = plan.get("target_weights") or {}
-    is_dual = "A_Dual_5T" in tw_map
-    left_frac = float(plan.get("dual_left_weight", 0.25)) if is_dual else 0.0
-    a_wt = float(tw_map.get("A_Dual_5T", 0.0)) * (1.0 - left_frac) if is_dual else float(tw_map.get("A_Sector_5T", 0.0))
-    if etf_plan and a_wt > 1e-4:
-        tranche_budget = (capital * a_wt) / 5.0
-        leg_label = "A 股双擎·右侧 5-Tranche 行业轮动(75%)" if is_dual else "A 股 5-Tranche 行业轮动"
+    # 26-Sector Cross-Sectional Chan Breadth Thermometer (Direction 5 v2 accounts)
+    sec_num = 3
+    cb_snap = aw_dash.get("chan_breadth") or plan.get("chan_breadth")
+    if cb_snap:
+        top_st = "⚡ 触发A股切债40%" if cb_snap.get("top_breadth_triggered") else "✅ 正常"
+        zs_st = "⚡ 触发A股切债35%" if cb_snap.get("zs_below_triggered") else "✅ 正常"
         lines.extend([
             "",
-            f"## 3. {leg_label}次日开盘动作（活跃子仓 `Tranche #{etf_plan['tranche_id']}`，对应本子仓资金约 `¥{tranche_budget:,.0f}`）",
+            f"## {sec_num}. 26 行业横截面缠论结构宽度温度计（截至 {cb_snap.get('date', as_of)}）",
+            "",
+            "| 温度计维度 | 当前读数 | 阈值 / 状态说明 |",
+            "|---|---:|---|",
+            f"| 周线底背离宽度 (`pct_wk_bot_div`) | **{cb_snap.get('pct_wk_bot_div', 0.0):.1%}** | 自适应左翼目标权重 **`{cb_snap.get('adaptive_left_weight', 0.0):.1%}`** (`clip(1.5×宽度, 0, 40%)`) |",
+            f"| 周线顶背离宽度 (`pct_wk_top_div`) | **{cb_snap.get('pct_wk_top_div', 0.0):.1%}** | 阈值 `20%` · {top_st} |",
+            f"| 破周中枢下沿宽度 (`pct_wk_below_zd`) | **{cb_snap.get('pct_wk_below_zd', 0.0):.1%}** | 阈值 `50%` · {zs_st} |",
+            f"| 周线中枢净宽度 (`ZG - ZD`) | **{cb_snap.get('net_wk_zs_breadth', 0.0):+.1%}** | 站上 `ZG_W` `{cb_snap.get('pct_wk_above_zg', 0.0):.1%}` vs 跌破 `ZD_W` `{cb_snap.get('pct_wk_below_zd', 0.0):.1%}` |",
+        ])
+        sec_num += 1
+
+    # Underlying A-share 5-Tranche tomorrow open action (supports `A_Sector_5T`, `A_Dual_5T`, `A_Adapt_5T`)
+    etf_plan = etf_dash.get("pending_plan") if etf_dash.get("available") else None
+    tw_map = plan.get("target_weights") or {}
+    is_adapt = "A_Adapt_5T" in tw_map
+    is_dual = is_adapt or ("A_Dual_5T" in tw_map)
+    a_key = "A_Adapt_5T" if is_adapt else ("A_Dual_5T" if "A_Dual_5T" in tw_map else "A_Sector_5T")
+    left_frac = float(plan.get("dual_left_weight", 0.0 if is_adapt else 0.25)) if is_dual else 0.0
+    a_total_w = float(tw_map.get(a_key, 0.0))
+    a_wt = a_total_w * (1.0 - left_frac)
+    if etf_plan and a_wt > 1e-4:
+        tranche_budget = (capital * a_wt) / 5.0
+        r_pct = int(round((1.0 - left_frac) * 100))
+        leg_label = f"A 股自适应双擎·右侧 5-Tranche 行业轮动({r_pct}%)" if is_adapt else (f"A 股双擎·右侧 5-Tranche 行业轮动({r_pct}%)" if is_dual else "A 股 5-Tranche 行业轮动")
+        lines.extend([
+            "",
+            f"## {sec_num}. {leg_label}次日开盘动作（活跃子仓 `Tranche #{etf_plan['tranche_id']}`，对应本子仓资金约 `¥{tranche_budget:,.0f}`）",
             "",
             "| 方向 | 行业指数 | 实盘对应 ETF | 子仓权重变动 | 预估调仓金额（元） | MultiMom |",
             "|---|---|---|---:|---:|---:|",
@@ -192,13 +215,15 @@ def build_daily_order_sheet_markdown(
                 f"{act['current_weight']:.1%} → {act['target_weight']:.1%} ({dw:+.1%}) | "
                 f"`¥{tranche_budget * dw:+,.0f}` | {sc_s} |"
             )
+        sec_num += 1
 
     if is_dual:
-        left_budget = capital * float(tw_map.get("A_Dual_5T", 0.0)) * left_frac
+        left_budget = capital * a_total_w * left_frac
+        l_pct = int(round(left_frac * 100))
         left_holdings = plan.get("dual_left_holdings") or []
         lines.extend([
             "",
-            f"## 4. A 股双擎·左侧周线底背离逆向子仓(25%，对应预算约 `¥{left_budget:,.0f}`)",
+            f"## {sec_num}. A 股双擎·左侧周线底背离逆向子仓（动态左翼 `{l_pct}%`，对应预算约 `¥{left_budget:,.0f}`）",
             "",
         ])
         if left_holdings:
