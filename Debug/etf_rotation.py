@@ -21,7 +21,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ChanConfig import CChanConfig
-from Common.CEnum import DATA_FIELD, KL_TYPE
+from Common.CEnum import BSP_TYPE, DATA_FIELD, KL_TYPE, MACD_ALGO
 from Common.CTime import CTime
 from Common.ModelUniverse import TRACKED_INDEX_INDUSTRY
 from Debug.bsp_portfolio_backtest import DEFAULT_DB_PATH, _norm_date
@@ -304,18 +304,50 @@ def compute_causal_daily_chan_signals(bars: Sequence[DailyBar]) -> Dict[str, Dic
             elif b.close < float(last_zs.low):
                 below_zs_low = 1.0
 
-        # Latest BSP within 15 daily bars
+        # Latest BSP within 15 daily bars (granular BSP types for graded risk control)
         recent_buy_bsp = 0.0
         recent_sell_bsp = 0.0
+        sell1_active = 0.0
+        sell2_active = 0.0
+        buy23_recovery = 0.0
+        last_bsp_age = 999.0
         bsps = kl_list.bs_point_lst.getSortedBspList()
         if bsps:
             last_bsp = bsps[-1]
             age = idx - int(last_bsp.klu.idx)
+            last_bsp_age = float(age)
+            btypes = set(last_bsp.type or [])
             if 0 <= age <= 15:
                 if last_bsp.is_buy:
                     recent_buy_bsp = 1.0
+                    if btypes & {BSP_TYPE.T2, BSP_TYPE.T2S, BSP_TYPE.T3A, BSP_TYPE.T3B}:
+                        buy23_recovery = 1.0
                 else:
                     recent_sell_bsp = 1.0
+                    if btypes & {BSP_TYPE.T2, BSP_TYPE.T2S, BSP_TYPE.T3A, BSP_TYPE.T3B}:
+                        sell2_active = 1.0
+                    if btypes & {BSP_TYPE.T1, BSP_TYPE.T1P}:
+                        sell1_active = 1.0
+
+        # Strictly causal daily Top Divergence (`日线顶背驰`):
+        # Latest up-bi makes a new price high over the preceding up-bi while MACD area/peak weakens.
+        top_divergence = 0.0
+        if len(kl_list.bi_list) >= 3:
+            up_bis = [bi for bi in kl_list.bi_list if bi.is_up()]
+            if len(up_bis) >= 2:
+                curr_up = up_bis[-1]
+                prev_up = up_bis[-2]
+                end_idx = int(curr_up.get_end_klu().idx)
+                if 0 <= (idx - end_idx) <= 5 and curr_up._high() > prev_up._high():
+                    try:
+                        c_area = float(curr_up.cal_macd_metric(MACD_ALGO.AREA, is_reverse=False))
+                        p_area = float(prev_up.cal_macd_metric(MACD_ALGO.AREA, is_reverse=False))
+                        c_peak = float(curr_up.cal_macd_metric(MACD_ALGO.PEAK, is_reverse=False))
+                        p_peak = float(prev_up.cal_macd_metric(MACD_ALGO.PEAK, is_reverse=False))
+                        if (p_area > 1e-8 and c_area < p_area * 0.90) or (p_peak > 1e-8 and c_peak < p_peak * 0.90):
+                            top_divergence = 1.0
+                    except Exception:
+                        pass
 
         chan_score = (
             0.5 * bi_dir
@@ -330,6 +362,11 @@ def compute_causal_daily_chan_signals(bars: Sequence[DailyBar]) -> Dict[str, Dic
             "below_zs_low": below_zs_low,
             "recent_buy_bsp": recent_buy_bsp,
             "recent_sell_bsp": recent_sell_bsp,
+            "sell1_active": sell1_active,
+            "sell2_active": sell2_active,
+            "buy23_recovery": buy23_recovery,
+            "top_divergence": top_divergence,
+            "last_bsp_age": last_bsp_age,
             "chan_score": float(chan_score),
         }
     return out
@@ -426,6 +463,9 @@ def run_etf_rotation_backtest(
     *,
     benchmark_bars: Optional[Sequence[DailyBar]] = None,
     market_gate_by_date: Optional[Dict[str, bool]] = None,
+    risk_multiplier_by_date: Optional[Dict[str, Dict[str, float]]] = None,
+    risk_realloc_mode: str = "cash",  # "cash" | "realloc"
+    daily_risk_trim: bool = False,
 ) -> RotationResult:
     """Simulate strictly causal ETF rotation: decide on day `T` close -> execute on day `T+1` open."""
     bar_map: Dict[str, Dict[str, DailyBar]] = {
@@ -444,6 +484,8 @@ def run_etf_rotation_backtest(
     one_way_cost = float(cfg.commission_rate) + float(cfg.slippage_bps) / 10_000.0
     cash = float(cfg.initial_capital)
     holdings: Dict[str, float] = {}  # code -> shares
+    base_target_weights: Dict[str, float] = {}  # last unscaled target weight per held code (for daily_risk_trim)
+    applied_risk_mult: Dict[str, float] = {}  # last applied risk multiplier per held code
     last_close: Dict[str, float] = {}
     pending_target_weights: Optional[Dict[str, float]] = None
 
@@ -596,16 +638,65 @@ def run_etf_rotation_backtest(
 
                 if not chosen:
                     pending_target_weights = {}
+                    base_target_weights = {}
+                    applied_risk_mult = {}
                 else:
                     # Target exposure scales with filled slots / top_k (unfilled slots stay in cash!)
                     slot_scale = len(chosen) / float(max(1, cfg.top_k))
                     if cfg.sizing_mode == "inv_vol":
                         inv_v = {c: 1.0 / max(day_vols.get(c, 0.25), 0.08) for c in chosen}
                         sum_iv = sum(inv_v.values())
-                        pending_target_weights = {c: slot_scale * (v / sum_iv) for c, v in inv_v.items()}
+                        raw_w = {c: slot_scale * (v / sum_iv) for c, v in inv_v.items()}
                     else:
                         w_each = 1.0 / float(max(1, cfg.top_k))
-                        pending_target_weights = {c: w_each for c in chosen}
+                        raw_w = {c: w_each for c in chosen}
+
+                    base_target_weights = dict(raw_w)
+                    if risk_multiplier_by_date is not None:
+                        day_rm = risk_multiplier_by_date.get(d, {})
+                        applied_risk_mult = {c: max(0.0, min(1.0, float(day_rm.get(c, 1.0)))) for c in chosen}
+                        scaled = {c: raw_w[c] * applied_risk_mult[c] for c in chosen if raw_w[c] * applied_risk_mult[c] > 1e-6}
+                        if risk_realloc_mode == "realloc" and scaled:
+                            sum_s = sum(scaled.values())
+                            # Reallocate trimmed budget to healthier chosen ETFs up to `slot_scale`,
+                            # while keeping individual cap <= min(0.55, slot_scale) so one ETF never absorbs 100%
+                            if sum_s > 1e-8 and sum_s < slot_scale:
+                                scale_up = min(slot_scale / sum_s, 1.5)
+                                scaled = {c: min(0.55, w * scale_up) for c, w in scaled.items()}
+                                tot_sc = sum(scaled.values())
+                                if tot_sc > slot_scale:
+                                    scaled = {c: w * (slot_scale / tot_sc) for c, w in scaled.items()}
+                        pending_target_weights = scaled
+                    else:
+                        applied_risk_mult = {c: 1.0 for c in chosen}
+                        pending_target_weights = raw_w
+        elif (
+            daily_risk_trim
+            and risk_multiplier_by_date is not None
+            and idx < len(all_dates) - 1
+            and holdings
+            and equity > 1e-6
+        ):
+            # Non-rebalance day protective risk check: if any held ETF's Chan risk multiplier
+            # drops strictly below its previously applied multiplier, schedule T+1 open protective trim!
+            day_rm = risk_multiplier_by_date.get(d, {})
+            need_trim = False
+            adj_w: Dict[str, float] = {}
+            for c, sh in holdings.items():
+                cur_w = (sh * last_close.get(c, 0.0)) / equity
+                prev_m = applied_risk_mult.get(c, 1.0)
+                new_m = max(0.0, min(1.0, float(day_rm.get(c, 1.0))))
+                if new_m < prev_m - 1e-6:
+                    need_trim = True
+                    base_w = base_target_weights.get(c, cur_w / max(prev_m, 0.1))
+                    tgt_c = min(cur_w, base_w * new_m)
+                    applied_risk_mult[c] = new_m
+                    if tgt_c > 1e-6:
+                        adj_w[c] = tgt_c
+                else:
+                    adj_w[c] = cur_w
+            if need_trim:
+                pending_target_weights = adj_w
 
     metrics = _compute_rotation_metrics(
         daily_nav=daily_nav,
