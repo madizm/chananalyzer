@@ -114,6 +114,13 @@ def test_aw_paper_init_step_idempotency_bond_cap_and_reset(tmp_path: Path):
     # Look-through weights must sum cleanly to ~1.0
     assert sum(r["weight"] for r in dash["lookthrough_etfs"]) == pytest.approx(1.0, abs=0.01)
 
+    # Order sheet markdown generation works cleanly and scales notional to custom capital
+    from scripts.run_daily_allweather_sync import build_daily_order_sheet_markdown
+
+    md = build_daily_order_sheet_markdown(db_path=db_path, account_id="aw_global_rp_b4", capital=500_000.0)
+    assert "511260.SH" in md and "513500.SH" in md and "518880.SH" in md
+    assert "¥500,000" in md
+
     # Reset works cleanly
     reset_aw_paper_account("aw_global_rp_b4", db_path=db_path)
     dash_reset = build_aw_paper_dashboard(account_id="aw_global_rp_b4", db_path=db_path)
