@@ -33,6 +33,17 @@
     .mode-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
     .mode-badge.auto { background: #dbeafe; color: #1d4ed8; }
     .mode-badge.manual { background: #fef3c7; color: #92400e; }
+    .mode-badge.etf { background: #dcfce7; color: #15803d; }
+    .track-switcher { display: inline-flex; gap: 6px; padding: 4px; background: #e2e8f0; border-radius: 8px; margin-bottom: 14px; }
+    .track-btn { border: none; background: transparent; color: #334155; padding: 7px 14px; border-radius: 6px; font-size: 13px; font-weight: 700; cursor: pointer; }
+    .track-btn.active { background: #fff; color: #0f172a; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12); }
+    .tranche-grid { display: grid; grid-template-columns: repeat(5, minmax(170px, 1fr)); gap: 8px; padding: 12px; }
+    .tranche-card { border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px; background: #f8fafc; font-size: 12px; }
+    .tranche-card.next-active { border-color: #2563eb; background: #eff6ff; }
+    .tranche-head { display: flex; align-items: center; justify-content: space-between; font-weight: 700; margin-bottom: 6px; }
+    .tranche-item { display: flex; justify-content: space-between; gap: 6px; padding: 2px 0; border-top: 1px dashed #e2e8f0; }
+    .etf-tag { display: inline-block; font-size: 11px; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 4px; padding: 1px 5px; font-weight: 600; }
+    @media (max-width: 1100px) { .tranche-grid { grid-template-columns: repeat(2, minmax(160px, 1fr)); } }
     .actions { display: flex; gap: 8px; align-items: center; }
     button.btn { height: 32px; border: 1px solid #2563eb; background: #2563eb; color: #fff; border-radius: 6px; padding: 0 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
     button.btn.secondary { border-color: #cbd5e1; background: #fff; color: #1e293b; }
@@ -81,9 +92,146 @@
     </nav>
   </header>
   <main>
+    <div class="track-switcher" id="track-switcher">
+      <button type="button" class="track-btn active" data-track="etf">行业 ETF 轮动（5-Tranche 推荐）</button>
+      <button type="button" class="track-btn" data-track="stock">30M 个股买点模拟盘</button>
+    </div>
+
+    <div id="message"></div>
+
+    <!-- ==================== ETF 5-Tranche Rotation View ==================== -->
+    <div id="view-etf">
+      <div class="toolbar">
+        <div class="account-tabs" id="etf-account-tabs"></div>
+        <div class="actions">
+          <button type="button" class="btn" id="btn-etf-step">推进至最新日线 & 生成次日开盘计划</button>
+          <button type="button" class="btn secondary" id="btn-etf-refresh">刷新</button>
+        </div>
+      </div>
+
+      <div class="acc-desc" id="etf-account-desc"></div>
+      <section class="kpi-grid" id="etf-kpi-grid"></section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>净值曲线：ETF 轮动 vs 26 行业等权 vs 沪深300</span>
+          <span class="panel-sub" id="etf-nav-legend"></span>
+        </div>
+        <div class="chart-box" id="etf-nav-chart"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>次日开盘调仓计划（Pending T+1 Open Rebalance）</span>
+          <span class="panel-sub" id="etf-plan-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>方向</th>
+                <th>跟踪指数</th>
+                <th>实盘对应 ETF</th>
+                <th>最新收盘</th>
+                <th>子仓当前权重 → 目标权重</th>
+                <th>权重变动 / 预估金额</th>
+                <th>MultiMom</th>
+                <th>20D波动率</th>
+              </tr>
+            </thead>
+            <tbody id="etf-plan-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>跨 5 份汇总持仓（Consolidated Holdings）</span>
+          <span class="panel-sub" id="etf-holdings-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>跟踪指数</th>
+                <th>实盘对应 ETF</th>
+                <th>组合权重</th>
+                <th>市值（元）</th>
+                <th>最新收盘</th>
+                <th>持有子仓（Tranches）</th>
+              </tr>
+            </thead>
+            <tbody id="etf-holdings-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>5 份错峰子仓明细（Tranche #0 ~ #4，周一至周五滚动周频）</span>
+          <span class="panel-sub" id="etf-tranches-meta"></span>
+        </div>
+        <div class="tranche-grid" id="etf-tranches-grid"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>26 正交行业实时动量天梯榜（Live MultiMom Leaderboard）</span>
+          <span class="panel-sub" id="etf-ranking-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>排名</th>
+                <th>跟踪指数</th>
+                <th>实盘对应 ETF</th>
+                <th>MultiMom (10/20/40D)</th>
+                <th>SharpeMom20</th>
+                <th>20D年化波动</th>
+                <th>MA20趋势</th>
+                <th>缠论否决</th>
+                <th>当前组合权重</th>
+                <th>分区状态</th>
+              </tr>
+            </thead>
+            <tbody id="etf-ranking-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>历史调仓成交台账（Recent ETF Rebalances）</span>
+          <span class="panel-sub" id="etf-reb-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>成交日（T+1开盘）</th>
+                <th>信号日</th>
+                <th>子仓</th>
+                <th>方向</th>
+                <th>跟踪指数</th>
+                <th>对应 ETF</th>
+                <th>成交价</th>
+                <th>成交金额</th>
+                <th>费用</th>
+                <th>目标权重</th>
+                <th>原因</th>
+              </tr>
+            </thead>
+            <tbody id="etf-reb-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== 30M Stock BSP Paper Trading View ==================== -->
+    <div id="view-stock" style="display:none;">
     <div id="regime-banner"></div>
     <div id="retrain-alert"></div>
-    <div id="message"></div>
 
     <div class="toolbar">
       <div class="account-tabs" id="account-tabs"></div>
@@ -208,7 +356,8 @@
         </table>
       </div>
     </section>
+    </div>
   </main>
-  <script src="/static/paper.js?v=20261212-01"></script>
+  <script src="/static/paper.js?v=20261213-01"></script>
 </body>
 </html>

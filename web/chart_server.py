@@ -13,7 +13,9 @@ from Debug.bsp_paper_trading import (
     skip_paper_order,
     step_all_paper_accounts,
 )
+from Debug.etf_paper_trading import step_all_etf_paper_accounts
 from .breadth_payload import METRICS, build_amount_share_payload, build_breadth_payload
+from .etf_paper_payload import build_etf_paper_dashboard
 from .rps_payload import build_rps_pool_payload
 from .chart_payload import build_chart_request, build_payload, payload_cache
 from .index_payload import build_index_dashboard
@@ -298,3 +300,32 @@ def paper_position_close(position_id: int, payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"平仓失败: {exc}") from exc
+
+
+@app.get("/api/etf-paper/dashboard")
+def etf_paper_dashboard(
+    account_id: str | None = Query(None, description="ETF 模拟盘账户ID，不传则默认首个账户"),
+):
+    try:
+        return build_etf_paper_dashboard(account_id=account_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取 ETF 轮动模拟盘看板失败: {exc}") from exc
+
+
+@app.post("/api/etf-paper/step")
+def etf_paper_step(payload: dict | None = Body(default=None)):
+    try:
+        body = payload or {}
+        acc_id = body.get("account_id")
+        start_date = body.get("start_date")
+        bootstrap_days = int(body.get("bootstrap_days") or 20)
+        results = step_all_etf_paper_accounts(
+            account_id=acc_id,
+            start_date=start_date,
+            default_bootstrap_days=bootstrap_days,
+        )
+        return {"ok": True, "results": results}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"推进 ETF 模拟盘失败: {exc}") from exc

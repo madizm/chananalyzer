@@ -1,3 +1,27 @@
+const trackSwitcherEl = document.getElementById('track-switcher');
+const viewEtfEl = document.getElementById('view-etf');
+const viewStockEl = document.getElementById('view-stock');
+
+// ETF view elements
+const etfAccountTabsEl = document.getElementById('etf-account-tabs');
+const etfAccountDescEl = document.getElementById('etf-account-desc');
+const etfKpiGridEl = document.getElementById('etf-kpi-grid');
+const etfNavLegendEl = document.getElementById('etf-nav-legend');
+const etfNavChartEl = document.getElementById('etf-nav-chart');
+const etfPlanMetaEl = document.getElementById('etf-plan-meta');
+const etfPlanBodyEl = document.getElementById('etf-plan-body');
+const etfHoldingsMetaEl = document.getElementById('etf-holdings-meta');
+const etfHoldingsBodyEl = document.getElementById('etf-holdings-body');
+const etfTranchesMetaEl = document.getElementById('etf-tranches-meta');
+const etfTranchesGridEl = document.getElementById('etf-tranches-grid');
+const etfRankingMetaEl = document.getElementById('etf-ranking-meta');
+const etfRankingBodyEl = document.getElementById('etf-ranking-body');
+const etfRebMetaEl = document.getElementById('etf-reb-meta');
+const etfRebBodyEl = document.getElementById('etf-reb-body');
+const btnEtfStepEl = document.getElementById('btn-etf-step');
+const btnEtfRefreshEl = document.getElementById('btn-etf-refresh');
+
+// Stock 30M view elements
 const regimeBannerEl = document.getElementById('regime-banner');
 const retrainAlertEl = document.getElementById('retrain-alert');
 const messageEl = document.getElementById('message');
@@ -17,7 +41,11 @@ const recentOrdersBodyEl = document.getElementById('recent-orders-body');
 const btnStepEl = document.getElementById('btn-step');
 const btnRefreshEl = document.getElementById('btn-refresh');
 
-let currentAccountId = new URLSearchParams(window.location.search).get('account_id') || '';
+const initParams = new URLSearchParams(window.location.search);
+let currentAccountId = initParams.get('account_id') || '';
+let currentEtfAccountId = initParams.get('etf_account_id') || '';
+const STOCK_IDS = new Set(['top300_ind2_atr12', 'top300_ind3_ma40', 'second_ma40_watch', 'manual_live']);
+let currentTrack = initParams.get('tab') || (STOCK_IDS.has(currentAccountId) ? 'stock' : 'etf');
 
 function esc(v) {
   return String(v ?? '')
@@ -398,4 +426,306 @@ positionsBodyEl.addEventListener('click', async ev => {
   }
 });
 
-loadDashboard().catch(e => showMsg(e.message, true));
+// ==================== ETF 5-Tranche Rotation Track ====================
+
+function renderEtfAccountTabs(accounts, selectedId) {
+  etfAccountTabsEl.innerHTML = (accounts || []).map(acc => {
+    const active = acc.id === selectedId ? ' active' : '';
+    return `
+      <button type="button" class="acc-tab${active}" data-etf-account-id="${esc(acc.id)}">
+        <div class="acc-tab-title">
+          <span>${esc(acc.name)}</span>
+          <span class="mode-badge etf">5-Tranche</span>
+        </div>
+        <div class="acc-tab-sub">
+          净值 ${fmtNum(acc.equity, 0)} (<span class="${toneClass(acc.total_return)}">${fmtPct(acc.total_return, true)}</span>) · 持仓板块 ${acc.unique_holdings} · 调仓 ${acc.rebalance_count}笔
+        </div>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderEtfKpis(sel) {
+  const k = sel.kpis || {};
+  etfAccountDescEl.innerHTML = `
+    <strong>${esc(sel.name)}</strong>（${esc(sel.id)}） — ${esc(sel.description || '')}
+    <span style="margin-left:10px;color:#64748b;">运行区间: ${esc(sel.start_date || '待初始化')} ~ ${esc(sel.last_processed_date || '-')}（共 ${k.trading_days || 0} 交易日）</span>
+  `;
+
+  const cards = [
+    ['总权益', fmtNum(k.equity, 0), `现金 ${fmtNum(k.cash, 0)} / 市值 ${fmtNum(k.market_value, 0)}`, ''],
+    ['累计收益', fmtPct(k.total_return, true), `26行业等权: ${fmtPct(k.ew_return, true)} · 沪深300: ${fmtPct(k.benchmark_return, true)}`, toneClass(k.total_return)],
+    ['超额等权 / 沪深300', fmtPct(k.excess_vs_ew, true), `vs 沪深300: ${fmtPct(k.excess_vs_csi300, true)} · Sharpe: ${fmtNum(k.sharpe_ratio, 2)}`, toneClass(k.excess_vs_ew)],
+    ['最大回撤 / 权益仓位', fmtPct(k.max_drawdown), `当前仓位: ${fmtPct(k.exposure)} (${k.unique_holdings_count || 0} 个板块)`, 'neg-num'],
+    ['累计调仓 / 费用', `${k.rebalance_count || 0} 笔`, `累计佣金: ¥${fmtNum(k.total_fees, 1)}（免印花税）`, ''],
+    ['次日开盘活跃子仓', k.pending_tranche_id != null ? `Tranche #${k.pending_tranche_id}` : '待生成', `待执行买卖动作: ${k.pending_actions_count || 0} 条`, ''],
+  ];
+  etfKpiGridEl.innerHTML = cards.map(([label, val, sub, cls]) => `
+    <div class="kpi">
+      <div class="kpi-label">${label}</div>
+      <div class="kpi-value ${cls}">${val}</div>
+      <div class="kpi-sub">${sub}</div>
+    </div>
+  `).join('');
+}
+
+function renderEtfNavChart(navList) {
+  if (!navList || navList.length === 0) {
+    etfNavLegendEl.textContent = '暂无每日净值记录';
+    etfNavChartEl.innerHTML = '<div style="color:#94a3b8;font-size:13px;padding:18px;text-align:center;">尚无净值记录，请点击右上角「推进至最新日线」初始化 5 份子仓。</div>';
+    return;
+  }
+  const latest = navList[navList.length - 1];
+  etfNavLegendEl.textContent = `${navList[0].date} ~ ${latest.date}（${navList.length} 日） | 蓝实线: ETF轮动 (${fmtNum(latest.nav, 4)}) · 橙虚线: 26行业等权 (${latest.ew_nav ? fmtNum(latest.ew_nav, 4) : '-'}) · 灰虚线: 沪深300 (${latest.benchmark_nav ? fmtNum(latest.benchmark_nav, 4) : '-'})`;
+
+  const W = 960, H = 200, padL = 52, padR = 16, padT = 16, padB = 26;
+  const navVals = navList.map(p => Number(p.nav || 1.0));
+  const ewVals = navList.map(p => (p.ew_nav != null ? Number(p.ew_nav) : null));
+  const benchVals = navList.map(p => (p.benchmark_nav != null ? Number(p.benchmark_nav) : null));
+  const allVals = [...navVals, ...ewVals.filter(v => v !== null), ...benchVals.filter(v => v !== null), 1.0];
+  let minY = Math.min(...allVals), maxY = Math.max(...allVals);
+  if (maxY - minY < 0.01) { minY -= 0.01; maxY += 0.01; }
+  const margin = (maxY - minY) * 0.1;
+  minY -= margin; maxY += margin;
+
+  const xAt = i => padL + (navList.length === 1 ? (W - padL - padR) / 2 : (i / (navList.length - 1)) * (W - padL - padR));
+  const yAt = v => padT + ((maxY - v) / (maxY - minY)) * (H - padT - padB);
+
+  const navPts = navVals.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const ewPts = ewVals.map((v, i) => v == null ? null : `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).filter(Boolean).join(' ');
+  const benchPts = benchVals.map((v, i) => v == null ? null : `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).filter(Boolean).join(' ');
+  const baseY = yAt(1.0).toFixed(1);
+
+  etfNavChartEl.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:200px;display:block;">
+      <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#cbd5e1" stroke-dasharray="4 4" />
+      <text x="6" y="${yAt(maxY) + 4}" font-size="11" fill="#64748b">${maxY.toFixed(3)}</text>
+      <text x="6" y="${Number(baseY) + 4}" font-size="11" fill="#64748b">1.000</text>
+      <text x="6" y="${yAt(minY) + 4}" font-size="11" fill="#64748b">${minY.toFixed(3)}</text>
+      ${benchPts ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3" points="${benchPts}" />` : ''}
+      ${ewPts ? `<polyline fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4 3" points="${ewPts}" />` : ''}
+      ${navList.length > 1
+        ? `<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="${navPts}" />`
+        : `<circle cx="${xAt(0)}" cy="${yAt(navVals[0])}" r="4.5" fill="#2563eb" />`}
+      <text x="${padL}" y="${H - 6}" font-size="11" fill="#64748b">${esc(navList[0].date)}</text>
+      <text x="${W - padR - 66}" y="${H - 6}" font-size="11" fill="#64748b">${esc(latest.date)}</text>
+    </svg>
+  `;
+}
+
+function renderEtfPendingPlan(plan) {
+  if (!plan) {
+    etfPlanMetaEl.textContent = '尚未生成';
+    etfPlanBodyEl.innerHTML = '<tr><td colspan="8" class="empty-row">请点击「推进至最新日线」生成次日开盘调仓计划。</td></tr>';
+    return;
+  }
+  const actions = plan.actions || [];
+  etfPlanMetaEl.textContent = `信号日 ${plan.signal_date} 收盘 → 次日开盘执行 Tranche #${plan.tranche_id}（子仓权益 ¥${fmtNum(plan.tranche_equity, 0)}）`;
+  if (!actions.length) {
+    etfPlanBodyEl.innerHTML = '<tr><td colspan="8" class="empty-row">当前无满足 MA20 绝对趋势过滤的标的，该子仓次日开盘保持 100% 现金防御。</td></tr>';
+    return;
+  }
+  etfPlanBodyEl.innerHTML = actions.map(a => {
+    const sidePill = a.side === 'buy'
+      ? '<span class="pill ok">买入/增配</span>'
+      : (a.side === 'sell' ? '<span class="pill bad">卖出/减配</span>' : '<span class="pill muted">续持</span>');
+    return `
+      <tr>
+        <td>${sidePill}</td>
+        <td><a class="chart-link stock-name" href="${esc(a.chart_url || '#')}" target="_blank"><span>${esc(a.name)}</span><span class="stock-code">${esc(a.code)}</span></a></td>
+        <td>${a.etf_code ? `<span class="etf-tag">${esc(a.etf_code)} ${esc(a.etf_name)}</span>` : '-'}</td>
+        <td>${fmtNum(a.close_price, 2)}</td>
+        <td>${fmtPct(a.current_weight)} → <strong>${fmtPct(a.target_weight)}</strong></td>
+        <td class="${toneClass(a.delta_weight)}" style="font-weight:700;">${fmtPct(a.delta_weight, true)} (¥${fmtNum(a.est_notional, 0)})</td>
+        <td>${a.score != null ? Number(a.score).toFixed(3) : '-'}</td>
+        <td>${a.vol20 != null ? fmtPct(a.vol20) : '-'}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderEtfHoldings(holdings, kpis) {
+  etfHoldingsMetaEl.textContent = `共持有 ${holdings.length} 个行业板块 | 权益仓位 ${fmtPct(kpis.exposure)} · 现金 ${fmtPct(1 - (kpis.exposure || 0))}`;
+  if (!holdings.length) {
+    etfHoldingsBodyEl.innerHTML = '<tr><td colspan="6" class="empty-row">当前空仓（全部持有现金）。</td></tr>';
+    return;
+  }
+  etfHoldingsBodyEl.innerHTML = holdings.map(h => {
+    const trBadges = (h.tranches || []).map(t => `<span class="pill muted" style="margin-right:3px;">#${t}</span>`).join('');
+    return `
+      <tr>
+        <td><a class="chart-link stock-name" href="${esc(h.chart_url)}" target="_blank"><span>${esc(h.name)}</span><span class="stock-code">${esc(h.code)}</span></a></td>
+        <td>${h.etf_code ? `<span class="etf-tag">${esc(h.etf_code)} ${esc(h.etf_name)}</span>` : '-'}</td>
+        <td style="font-weight:700;">${fmtPct(h.weight)}</td>
+        <td>¥${fmtNum(h.market_value, 0)}</td>
+        <td>${fmtNum(h.last_price, 2)}</td>
+        <td>${trBadges}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderEtfTranches(tranches, pendingTid) {
+  etfTranchesMetaEl.textContent = pendingTid != null ? `蓝框标识 Tranche #${pendingTid} 为次日开盘即将轮动调仓的子仓` : '';
+  if (!tranches || !tranches.length) {
+    etfTranchesGridEl.innerHTML = '<div style="color:#94a3b8;font-size:12px;">暂无子仓信息</div>';
+    return;
+  }
+  etfTranchesGridEl.innerHTML = tranches.map(t => {
+    const isNext = pendingTid != null && Number(t.tranche_id) === Number(pendingTid);
+    const itemsHtml = (t.holdings || []).length
+      ? t.holdings.map(h => `
+          <div class="tranche-item">
+            <span>${esc(h.name)} <span style="color:#64748b;">${esc(h.etf_code)}</span></span>
+            <strong>${fmtPct(h.weight)}</strong>
+          </div>`).join('')
+      : '<div class="tranche-item" style="color:#94a3b8;"><span>100% 现金防御</span><strong>0%</strong></div>';
+    return `
+      <div class="tranche-card${isNext ? ' next-active' : ''}">
+        <div class="tranche-head">
+          <span>Tranche #${t.tranche_id}${isNext ? '（次日调仓）' : ''}</span>
+          <span>¥${fmtNum(t.equity, 0)}</span>
+        </div>
+        <div style="color:#64748b;margin-bottom:6px;font-size:11px;">
+          仓位 ${fmtPct(t.exposure)} · 上次调仓 ${esc(t.last_rebalance_date || '待建仓')}
+        </div>
+        ${itemsHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+function renderEtfRanking(rows, rankingDate) {
+  etfRankingMetaEl.textContent = rankingDate ? `截至 ${rankingDate} 收盘（共 ${rows.length} 个正交行业；Top3 建仓区 / Top4-5 保留缓冲区）` : '';
+  if (!rows || !rows.length) {
+    etfRankingBodyEl.innerHTML = '<tr><td colspan="10" class="empty-row">暂无行业动量截面数据。</td></tr>';
+    return;
+  }
+  etfRankingBodyEl.innerHTML = rows.map(r => {
+    const maBadge = r.above_ma20 ? '<span class="pill ok">站上MA20</span>' : '<span class="pill muted">弱于MA20</span>';
+    const chanBadge = r.chan_vetoed ? '<span class="pill bad">缠论卖点否决</span>' : '<span class="pill muted">通过</span>';
+    let zoneBadge = '<span class="pill muted">观察</span>';
+    if (r.zone === 'top3_buy') zoneBadge = '<span class="pill ok">Top3 目标区</span>';
+    else if (r.zone === 'top5_hold') zoneBadge = '<span class="pill warn">Top5 保留区</span>';
+    else if (r.zone === 'chan_veto') zoneBadge = '<span class="pill bad">缠论否决</span>';
+    else if (r.zone === 'cash_filter') zoneBadge = '<span class="pill muted">趋势过滤</span>';
+    return `
+      <tr>
+        <td style="font-weight:700;">#${r.rank}</td>
+        <td><a class="chart-link stock-name" href="${esc(r.chart_url)}" target="_blank"><span>${esc(r.name)}</span><span class="stock-code">${esc(r.code)}</span></a></td>
+        <td>${r.etf_code ? `<span class="etf-tag">${esc(r.etf_code)} ${esc(r.etf_name)}</span>` : '-'}</td>
+        <td class="${toneClass(r.multi_mom)}" style="font-weight:700;">${r.multi_mom != null ? Number(r.multi_mom).toFixed(3) : '-'}</td>
+        <td class="${toneClass(r.sharpe_mom20)}">${r.sharpe_mom20 != null ? Number(r.sharpe_mom20).toFixed(3) : '-'}</td>
+        <td>${r.vol20_ann != null ? fmtPct(r.vol20_ann) : '-'}</td>
+        <td>${maBadge}</td>
+        <td>${chanBadge}</td>
+        <td>${r.current_weight > 0 ? `<strong>${fmtPct(r.current_weight)}</strong>` : '-'}</td>
+        <td>${zoneBadge}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderEtfRebalances(rows) {
+  etfRebMetaEl.textContent = `最近 ${rows.length} 笔调仓记录`;
+  if (!rows || !rows.length) {
+    etfRebBodyEl.innerHTML = '<tr><td colspan="11" class="empty-row">暂无调仓记录。</td></tr>';
+    return;
+  }
+  etfRebBodyEl.innerHTML = rows.map(r => {
+    const sideBadge = r.side === 'buy'
+      ? '<span class="pill ok">买入</span>'
+      : '<span class="pill bad">卖出</span>';
+    return `
+      <tr>
+        <td>${esc(r.exec_date)}</td>
+        <td>${esc(r.signal_date)}</td>
+        <td><span class="pill muted">#${r.tranche_id}</span></td>
+        <td>${sideBadge}</td>
+        <td><a class="chart-link" href="${esc(r.chart_url)}" target="_blank">${esc(r.name)} (${esc(r.code)})</a></td>
+        <td>${r.etf_code ? `<span class="etf-tag">${esc(r.etf_code)} ${esc(r.etf_name)}</span>` : '-'}</td>
+        <td>${fmtNum(r.exec_price, 2)}</td>
+        <td>¥${fmtNum(r.notional, 0)}</td>
+        <td>¥${fmtNum(r.fee, 1)}</td>
+        <td>${fmtPct(r.target_weight)}</td>
+        <td class="reason-cell">${esc(r.reason || '-')}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function loadEtfDashboard() {
+  showMsg('');
+  const qs = currentEtfAccountId ? `?account_id=${encodeURIComponent(currentEtfAccountId)}` : '';
+  const data = await apiJson(`/api/etf-paper/dashboard${qs}`);
+  if (!data.available) {
+    showMsg(data.message || 'ETF 模拟盘暂不可用');
+    return;
+  }
+  currentEtfAccountId = data.selected_account.id;
+  renderEtfAccountTabs(data.accounts, currentEtfAccountId);
+  renderEtfKpis(data.selected_account);
+  renderEtfNavChart(data.daily_nav || []);
+  renderEtfPendingPlan(data.pending_plan);
+  renderEtfHoldings(data.aggregated_holdings || [], data.selected_account.kpis || {});
+  renderEtfTranches(data.tranches || [], data.pending_plan ? data.pending_plan.tranche_id : null);
+  renderEtfRanking(data.sector_ranking_26 || [], data.ranking_date || '');
+  renderEtfRebalances(data.recent_rebalances || []);
+}
+
+function switchTrack(track) {
+  currentTrack = track === 'stock' ? 'stock' : 'etf';
+  trackSwitcherEl.querySelectorAll('.track-btn').forEach(b => {
+    b.classList.toggle('active', b.getAttribute('data-track') === currentTrack);
+  });
+  viewEtfEl.style.display = currentTrack === 'etf' ? 'block' : 'none';
+  viewStockEl.style.display = currentTrack === 'stock' ? 'block' : 'none';
+  const url = new URL(window.location.href);
+  url.searchParams.set('tab', currentTrack);
+  window.history.replaceState({}, '', url);
+  if (currentTrack === 'etf') {
+    loadEtfDashboard().catch(e => showMsg(e.message, true));
+  } else {
+    loadDashboard().catch(e => showMsg(e.message, true));
+  }
+}
+
+trackSwitcherEl.addEventListener('click', ev => {
+  const btn = ev.target.closest('[data-track]');
+  if (!btn) return;
+  switchTrack(btn.getAttribute('data-track'));
+});
+
+etfAccountTabsEl.addEventListener('click', ev => {
+  const btn = ev.target.closest('[data-etf-account-id]');
+  if (!btn) return;
+  currentEtfAccountId = btn.getAttribute('data-etf-account-id');
+  const url = new URL(window.location.href);
+  url.searchParams.set('etf_account_id', currentEtfAccountId);
+  window.history.replaceState({}, '', url);
+  loadEtfDashboard().catch(e => showMsg(e.message, true));
+});
+
+btnEtfRefreshEl.addEventListener('click', () => {
+  loadEtfDashboard().catch(e => showMsg(e.message, true));
+});
+
+btnEtfStepEl.addEventListener('click', async () => {
+  btnEtfStepEl.disabled = true;
+  try {
+    const res = await apiJson('/api/etf-paper/step', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: null }),
+    });
+    const summary = (res.results || []).map(r => `${r.account_id}: 推进${r.days_processed}日/调仓${r.rebalances_executed}笔`).join('；');
+    await loadEtfDashboard();
+    showMsg(`ETF 模拟盘推进完成：${summary}`);
+  } catch (e) {
+    showMsg(e.message, true);
+  } finally {
+    btnEtfStepEl.disabled = false;
+  }
+});
+
+switchTrack(currentTrack);
