@@ -243,6 +243,13 @@ def compute_causal_weekly_and_dayseg_signals(bars: Sequence[DailyBar]) -> Dict[s
         if idx >= 10:
             day_kl.cal_seg_and_zs()
 
+        # Daily Bi direction (latest confirmed daily bi)
+        day_bi_dir = 0.0
+        for bi in reversed(day_kl.bi_list):
+            if bi.is_sure:
+                day_bi_dir = 1.0 if bi.is_up() else -1.0
+                break
+
         # Daily Segment direction & internal ZhongShu count (`zs_cnt >= 2` = true trend a+A+b+B+c!)
         seg_dir = 0.0
         cur_seg_zs_cnt = 0.0
@@ -316,6 +323,7 @@ def compute_causal_weekly_and_dayseg_signals(bars: Sequence[DailyBar]) -> Dict[s
             **wk_state,
             "wk_above_zg": wk_above_zg,
             "wk_below_zd": wk_below_zd,
+            "day_bi_dir": day_bi_dir,
             "seg_dir": seg_dir,
             "cur_seg_zs_cnt": cur_seg_zs_cnt,
             "seg_zs_high": seg_zs_high,

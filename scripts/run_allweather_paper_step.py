@@ -20,12 +20,12 @@ from web.allweather_paper_payload import build_aw_paper_dashboard
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="跨资产全天候（A4/B4/B7）实盘模拟盘每日增量推进工具。")
+    parser = argparse.ArgumentParser(description="跨资产全天候（A4/B4/B7/B7+缠论/A6+缠论）实盘模拟盘每日增量推进工具。")
     parser.add_argument("--init", action="store_true", help="初始化默认跨资产全天候模拟账户（幂等）。")
     parser.add_argument("--step", action="store_true", help="推进全部（或指定）全天候账户至最新日线。")
     parser.add_argument("--status", action="store_true", help="打印各全天候账户净值、宏观资产权重与底层穿透 ETF 清单。")
     parser.add_argument("--reset", action="store_true", help="清空指定账户历史并重置（需配合 --account）。")
-    parser.add_argument("--account", default=None, help="指定账户 ID（aw_global_rp_b4 / aw_domestic_rp_a4 / aw_global_trend_rp_b7）。")
+    parser.add_argument("--account", default=None, help="指定账户 ID（aw_global_rp_b4 / aw_global_trend_rp_b7 / aw_global_chan_b7 / aw_domestic_rp_a4 / aw_domestic_chan_a6）。")
     parser.add_argument("--start-date", default=None, help="首次初始化起始日期 YYYY-MM-DD（默认回溯近 60 个交易日）。")
     parser.add_argument("--bootstrap-days", type=int, default=60, help="默认初始化回溯交易日数（默认 60）。")
     parser.add_argument("--db-path", default=str(DEFAULT_DB_PATH))

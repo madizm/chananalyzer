@@ -695,11 +695,15 @@ async function loadEtfDashboard() {
 function renderAwAccountTabs(accounts, selectedId) {
   awAccountTabsEl.innerHTML = (accounts || []).map(acc => {
     const active = acc.id === selectedId ? ' active' : '';
+    const isChan = String(acc.id || '').includes('_chan_');
+    const badge = isChan
+      ? '<span class="mode-badge etf">缠论终极</span>'
+      : '<span class="mode-badge aw">全天候</span>';
     return `
       <button type="button" class="acc-tab${active}" data-aw-account-id="${esc(acc.id)}">
         <div class="acc-tab-title">
           <span>${esc(acc.name)}</span>
-          <span class="mode-badge aw">全天候</span>
+          ${badge}
         </div>
         <div class="acc-tab-sub">
           净值 ${fmtNum(acc.equity, 0)} (<span class="${toneClass(acc.total_return)}">${fmtPct(acc.total_return, true)}</span>) · 再平衡 ${acc.rebalance_count}笔 · 截至 ${esc(acc.last_processed_date || '-')}
@@ -781,15 +785,16 @@ function renderAwNavChart(navList) {
 }
 
 function renderAwLookthrough(rows, equity) {
-  awLtMetaEl.textContent = `共 ${rows.length} 只实盘场内 ETF（自动穿透 A 股 5-Tranche 行业轮动成分），合计权益 ¥${fmtNum(equity, 0)}`;
+  awLtMetaEl.textContent = `共 ${rows.length} 只实盘场内 ETF（自动穿透 A 股 5-Tranche / 双擎成分），合计权益 ¥${fmtNum(equity, 0)}`;
   if (!rows || !rows.length) {
     awLtBodyEl.innerHTML = '<tr><td colspan="5" class="empty-row">请先推进模拟盘以生成穿透清单。</td></tr>';
     return;
   }
   awLtBodyEl.innerHTML = rows.map(r => {
-    const catPill = r.sleeve === 'A_Sector_5T'
-      ? '<span class="pill ok">' + esc(r.category) + '</span>'
-      : '<span class="pill muted">' + esc(r.category) + '</span>';
+    const isLeft = String(r.category || '').includes('左侧');
+    const isRight = r.sleeve === 'A_Sector_5T' || (r.sleeve === 'A_Dual_5T' && !isLeft && !String(r.category || '').includes('空仓'));
+    const pillCls = isLeft ? 'warn' : (isRight ? 'ok' : 'muted');
+    const catPill = `<span class="pill ${pillCls}">${esc(r.category)}</span>`;
     return `
       <tr>
         <td>${catPill}</td>
@@ -818,6 +823,12 @@ function renderAwPlan(plan) {
       ? '<span class="pill ok">增配</span>'
       : (a.side === 'sell' ? '<span class="pill bad">减配</span>' : '<span class="pill muted">平衡</span>');
     const maPill = a.above_ma60 ? '<span class="pill ok">站上MA60</span>' : '<span class="pill warn">弱于MA60</span>';
+    let divPill = '';
+    if (a.wk_top_triggered) {
+      divPill = ` <span class="pill bad">⚡周顶背离切债 ${Number(a.wk_top_div_deg || 0).toFixed(2)}</span>`;
+    } else if (a.wk_top_div_deg != null && Number(a.wk_top_div_deg) > 0) {
+      divPill = ` <span class="pill muted">周顶背离 ${Number(a.wk_top_div_deg).toFixed(2)}</span>`;
+    }
     return `
       <tr>
         <td style="font-weight:700;">${esc(a.sleeve)}</td>
@@ -826,7 +837,7 @@ function renderAwPlan(plan) {
         <td>${fmtPct(a.current_weight)} → <strong>${fmtPct(a.target_weight)}</strong></td>
         <td class="${toneClass(a.delta_weight)}" style="font-weight:700;">${fmtPct(a.delta_weight, true)} (¥${fmtNum(a.est_notional, 0)})</td>
         <td>${a.vol60_ann != null ? fmtPct(a.vol60_ann) : '-'}</td>
-        <td>${maPill}</td>
+        <td>${maPill}${divPill}</td>
       </tr>
     `;
   }).join('');

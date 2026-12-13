@@ -151,27 +151,35 @@ def build_daily_order_sheet_markdown(
 
     lines.extend([
         "",
-        "## 2. 宏观大类风险平价监控（60D 反波动率 + MA60 趋势）",
+        "## 2. 宏观大类风险平价监控（60D 反波动率 + MA60 趋势 + 周线顶背离）",
         "",
-        "| 大类子仓 | 对应 ETF | 当前漂移权重 | 目标权重 | 偏离 | 60D年化波动 | MA60 趋势 |",
+        "| 大类子仓 | 对应 ETF | 当前漂移权重 | 目标权重 | 偏离 | 60D年化波动 | MA60 / 周顶背离 |",
         "|---|---|---:|---:|---:|---:|:---:|",
     ])
     for act in plan.get("actions") or []:
         vol_s = f"{act['vol60_ann']:.1%}" if act.get("vol60_ann") is not None else "-"
         ma_s = "✅ 站上MA60" if act.get("above_ma60") else "⚠️ 弱于MA60"
+        if act.get("wk_top_triggered"):
+            ma_s += f" · ⚡周顶背离切债({act.get('wk_top_div_deg', 0):.2f})"
+        elif act.get("wk_top_div_deg") is not None and float(act.get("wk_top_div_deg")) > 0:
+            ma_s += f" · 周顶背离({act['wk_top_div_deg']:.2f})"
         lines.append(
             f"| `{act['sleeve']}` | `{act['etf_code']}` {act['etf_name']} | {act['current_weight']:.1%} | "
             f"**{act['target_weight']:.1%}** | {act['delta_weight']:+.1%} | {vol_s} | {ma_s} |"
         )
 
-    # Underlying A-share 5-Tranche tomorrow open action
+    # Underlying A-share 5-Tranche tomorrow open action (supports both `A_Sector_5T` and `A_Dual_5T`)
     etf_plan = etf_dash.get("pending_plan") if etf_dash.get("available") else None
-    a_wt = float((plan.get("target_weights") or {}).get("A_Sector_5T", 0.0))
-    if etf_plan:
+    tw_map = plan.get("target_weights") or {}
+    is_dual = "A_Dual_5T" in tw_map
+    left_frac = float(plan.get("dual_left_weight", 0.25)) if is_dual else 0.0
+    a_wt = float(tw_map.get("A_Dual_5T", 0.0)) * (1.0 - left_frac) if is_dual else float(tw_map.get("A_Sector_5T", 0.0))
+    if etf_plan and a_wt > 1e-4:
         tranche_budget = (capital * a_wt) / 5.0
+        leg_label = "A 股双擎·右侧 5-Tranche 行业轮动(75%)" if is_dual else "A 股 5-Tranche 行业轮动"
         lines.extend([
             "",
-            f"## 3. A 股 5-Tranche 行业轮动次日开盘动作（活跃子仓 `Tranche #{etf_plan['tranche_id']}`，对应本子仓资金约 `¥{tranche_budget:,.0f}`）",
+            f"## 3. {leg_label}次日开盘动作（活跃子仓 `Tranche #{etf_plan['tranche_id']}`，对应本子仓资金约 `¥{tranche_budget:,.0f}`）",
             "",
             "| 方向 | 行业指数 | 实盘对应 ETF | 子仓权重变动 | 预估调仓金额（元） | MultiMom |",
             "|---|---|---|---:|---:|---:|",
@@ -185,6 +193,28 @@ def build_daily_order_sheet_markdown(
                 f"`¥{tranche_budget * dw:+,.0f}` | {sc_s} |"
             )
 
+    if is_dual:
+        left_budget = capital * float(tw_map.get("A_Dual_5T", 0.0)) * left_frac
+        left_holdings = plan.get("dual_left_holdings") or []
+        lines.extend([
+            "",
+            f"## 4. A 股双擎·左侧周线底背离逆向子仓(25%，对应预算约 `¥{left_budget:,.0f}`)",
+            "",
+        ])
+        if left_holdings:
+            lines.extend([
+                "| 行业指数 | 实盘对应 ETF | 左翼子仓权重 | 对应金额（元） | 周线底背离度 |",
+                "|---|---|---:|---:|---:|",
+            ])
+            for lh in left_holdings:
+                lhw = float(lh.get("weight") or 0.0)
+                lines.append(
+                    f"| `{lh['code']}` {lh['name']} | `{lh['etf_code']}` {lh['etf_name']} | "
+                    f"**{lhw:.1%}** | `¥{left_budget * lhw:,.0f}` | `{lh.get('wk_bot_div_deg', 0.0):.3f}` |"
+                )
+        else:
+            lines.append("- 当前无满足 `wk_bot_div_deg >= 0.35` 的周线底背离行业，本左翼预算暂存 `511880.SH` 银华日利（或现金）。")
+
     lines.append("")
     return "\n".join(lines)
 
@@ -192,7 +222,7 @@ def build_daily_order_sheet_markdown(
 def main() -> None:
     parser = argparse.ArgumentParser(description="盘后一键同步行情 + 推进全天候/ETF模拟盘 + 生成次日开盘调仓清单。")
     parser.add_argument("--skip-fetch", action="store_true", help="跳过本地 TDX 行情增量拉取（仅基于现有 chan.db 推进并出单）。")
-    parser.add_argument("--account", default="aw_global_rp_b4", help="出单主账户（aw_global_rp_b4 / aw_domestic_rp_a4 / aw_global_trend_rp_b7）。")
+    parser.add_argument("--account", default="aw_global_rp_b4", help="出单主账户（aw_global_chan_b7 / aw_domestic_chan_a6 / aw_global_rp_b4 / aw_global_trend_rp_b7 / aw_domestic_rp_a4）。")
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="按你的实盘资金规模缩放每只 ETF 金额（默认 100 万）。")
     parser.add_argument("--lookback-days", type=int, default=30, help="TDX 增量回补自然日数（默认 30）。")
     parser.add_argument("--out-dir", default=str(ROOT_DIR / "output"))

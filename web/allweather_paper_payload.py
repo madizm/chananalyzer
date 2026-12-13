@@ -22,8 +22,10 @@ from web.etf_paper_payload import build_etf_paper_dashboard
 
 ACCOUNT_SORT_ORDER = {
     "aw_global_rp_b4": 0,
-    "aw_domestic_rp_a4": 1,
-    "aw_global_trend_rp_b7": 2,
+    "aw_global_trend_rp_b7": 1,
+    "aw_global_chan_b7": 2,
+    "aw_domestic_rp_a4": 3,
+    "aw_domestic_chan_a6": 4,
 }
 
 
@@ -100,13 +102,14 @@ def _build_lookthrough_etf_allocation(
     macro_weights: Dict[str, float],
     equity: float,
     db_path: Path,
+    pending_plan: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Expand `A_Sector_5T` macro weight into real underlying A-share tradable sector ETFs + direct cross-asset ETFs."""
+    """Expand `A_Sector_5T` or `A_Dual_5T` macro weight into real underlying A-share tradable sector ETFs + direct cross-asset ETFs."""
     rows: List[Dict[str, Any]] = []
 
     # Direct non-A-sector ETFs (Gold, 10Y Bond, S&P 500, etc.)
     for sleeve, w in macro_weights.items():
-        if sleeve == "A_Sector_5T" or w <= 1e-4:
+        if sleeve in ("A_Sector_5T", "A_Dual_5T") or w <= 1e-4:
             continue
         etf_c, etf_n = SLEEVE_ETF_META.get(sleeve, (sleeve, sleeve))
         rows.append(
@@ -122,9 +125,20 @@ def _build_lookthrough_etf_allocation(
             }
         )
 
-    # Expand `A_Sector_5T` weight using live `etf_multimom_invvol_5t` holdings
+    # Expand `A_Sector_5T` or `A_Dual_5T` weight
     a_wt = float(macro_weights.get("A_Sector_5T", 0.0))
-    if a_wt > 1e-4:
+    a_dual_wt = float(macro_weights.get("A_Dual_5T", 0.0))
+    is_dual = a_dual_wt > 1e-4
+    eff_a_sleeve = "A_Dual_5T" if is_dual else "A_Sector_5T"
+    eff_a_total = a_dual_wt if is_dual else a_wt
+
+    if eff_a_total > 1e-4:
+        left_frac = float((pending_plan or {}).get("dual_left_weight", 0.25)) if is_dual else 0.0
+        right_wt = eff_a_total * (1.0 - left_frac)
+        left_wt = eff_a_total * left_frac
+        cash_total = 0.0
+
+        # 1) Right-side 5-Tranche MultiMom leg
         etf_dash = build_etf_paper_dashboard(
             account_id="etf_multimom_invvol_5t",
             db_path=db_path,
@@ -135,13 +149,13 @@ def _build_lookthrough_etf_allocation(
             invested_sum = sum(float(h.get("weight") or 0.0) for h in holdings)
             for h in holdings:
                 hw = float(h.get("weight") or 0.0)
-                eff_w = a_wt * hw
+                eff_w = right_wt * hw
                 if eff_w <= 1e-4:
                     continue
                 rows.append(
                     {
-                        "category": "A股5份行业轮动穿透",
-                        "sleeve": "A_Sector_5T",
+                        "category": "A股双擎·右侧动量(75%)" if is_dual else "A股5份行业轮动穿透",
+                        "sleeve": eff_a_sleeve,
                         "etf_code": h.get("etf_code") or h.get("code"),
                         "etf_name": h.get("etf_name") or h.get("name"),
                         "underlying_name": f"{h.get('name')} ({h.get('code')})",
@@ -150,32 +164,57 @@ def _build_lookthrough_etf_allocation(
                         "chart_url": _day_chart_url(h.get("code") or ""),
                     }
                 )
-            cash_frac = max(0.0, 1.0 - invested_sum)
-            if cash_frac > 0.01:
-                eff_c = a_wt * cash_frac
-                rows.append(
-                    {
-                        "category": "A股轮动空仓现金",
-                        "sleeve": "A_Sector_5T",
-                        "etf_code": "511880.SH",
-                        "etf_name": "银华日利ETF(或现金)",
-                        "underlying_name": "A股轮动未满仓防御槽位",
-                        "weight": round(eff_c, 4),
-                        "notional": round(eff_c * equity, 2),
-                        "chart_url": _day_chart_url("511880.SH"),
-                    }
-                )
+            cash_total += right_wt * max(0.0, 1.0 - invested_sum)
         else:
             rows.append(
                 {
-                    "category": "A股5份行业轮动",
-                    "sleeve": "A_Sector_5T",
+                    "category": "A股双擎·右侧动量(75%)" if is_dual else "A股5份行业轮动",
+                    "sleeve": eff_a_sleeve,
                     "etf_code": "A股行业轮动",
                     "etf_name": "请先推进「行业ETF轮动」以穿透成分",
                     "underlying_name": "MultiMom + InvVol 5-Tranche",
-                    "weight": round(a_wt, 4),
-                    "notional": round(a_wt * equity, 2),
+                    "weight": round(right_wt, 4),
+                    "notional": round(right_wt * equity, 2),
                     "chart_url": "/paper?tab=etf",
+                }
+            )
+
+        # 2) Left-side 5-Tranche Weekly Bottom-Divergence leg (for `A_Dual_5T`)
+        if is_dual and left_wt > 1e-4:
+            left_holdings = (pending_plan or {}).get("dual_left_holdings") or []
+            left_invested = 0.0
+            for lh in left_holdings:
+                lhw = float(lh.get("weight") or 0.0)
+                left_invested += lhw
+                eff_w = left_wt * lhw
+                if eff_w <= 1e-4:
+                    continue
+                div_s = f"周底背离={lh.get('wk_bot_div_deg', 0.0):.2f}"
+                rows.append(
+                    {
+                        "category": "A股双擎·左侧周底背离(25%)",
+                        "sleeve": "A_Dual_5T",
+                        "etf_code": lh.get("etf_code") or lh.get("code"),
+                        "etf_name": lh.get("etf_name") or lh.get("name"),
+                        "underlying_name": f"{lh.get('name')} ({lh.get('code')}, {div_s})",
+                        "weight": round(eff_w, 4),
+                        "notional": round(eff_w * equity, 2),
+                        "chart_url": _day_chart_url(lh.get("code") or ""),
+                    }
+                )
+            cash_total += left_wt * max(0.0, 1.0 - left_invested)
+
+        if cash_total > 0.005:
+            rows.append(
+                {
+                    "category": "A股双擎空仓防御现金" if is_dual else "A股轮动空仓现金",
+                    "sleeve": eff_a_sleeve,
+                    "etf_code": "511880.SH",
+                    "etf_name": "银华日利ETF(或现金)",
+                    "underlying_name": "A股未满仓防御槽位（右侧+左侧空仓合并）" if is_dual else "A股轮动未满仓防御槽位",
+                    "weight": round(cash_total, 4),
+                    "notional": round(cash_total * equity, 2),
+                    "chart_url": _day_chart_url("511880.SH"),
                 }
             )
 
@@ -265,6 +304,7 @@ def build_aw_paper_dashboard(
         macro_weights=eff_macro_w,
         equity=float(kpis["equity"]),
         db_path=db_path,
+        pending_plan=pending_plan,
     )
 
     recent_rebalances = [

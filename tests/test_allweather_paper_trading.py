@@ -43,6 +43,7 @@ def _make_synthetic_nav_maps(dates: list[str]) -> dict[str, dict[str, float]]:
 
     return {
         "A_Sector_5T": _to_map(a_r),
+        "A_Dual_5T": _to_map(0.75 * a_r + 0.25 * (0.0004 + rng.normal(0.0, 0.008, size=n))),
         "US_SP500": _to_map(sp_r),
         "Gold": _to_map(g_r),
         "Bond_10Y": _to_map(b_r),
@@ -57,7 +58,13 @@ def test_aw_paper_init_step_idempotency_bond_cap_and_reset(tmp_path: Path):
     nav_maps = _make_synthetic_nav_maps(dates)
 
     created1 = init_default_aw_paper_accounts(db_path=db_path)
-    assert set(created1) == {"aw_global_rp_b4", "aw_domestic_rp_a4", "aw_global_trend_rp_b7"}
+    assert set(created1) == {
+        "aw_global_rp_b4",
+        "aw_domestic_rp_a4",
+        "aw_global_trend_rp_b7",
+        "aw_global_chan_b7",
+        "aw_domestic_chan_a6",
+    }
     assert init_default_aw_paper_accounts(db_path=db_path) == []
 
     # Step B4 over dates[70..100]
@@ -126,3 +133,80 @@ def test_aw_paper_init_step_idempotency_bond_cap_and_reset(tmp_path: Path):
     dash_reset = build_aw_paper_dashboard(account_id="aw_global_rp_b4", db_path=db_path)
     assert dash_reset["selected_account"]["kpis"]["trading_days"] == 0
     assert dash_reset["selected_account"]["kpis"]["equity"] == pytest.approx(1_000_000.0)
+
+
+def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Path):
+    db_path = tmp_path / "aw_chan_paper.db"
+    dates = _make_dates(130)
+    nav_maps = _make_synthetic_nav_maps(dates)
+
+    # Inject synthetic macro weekly top-divergence on US_SP500 on the final day (`0.72 >= 0.55`)
+    last_d = dates[-1]
+    macro_sigs = {
+        "A_Dual_5T": {d: {"wk_top_div_deg": 0.15} for d in dates},
+        "US_SP500": {d: {"wk_top_div_deg": 0.72 if d == last_d else 0.0} for d in dates},
+        "Gold": {d: {"wk_top_div_deg": 0.0} for d in dates},
+    }
+    left_holdings = [
+        {
+            "code": "000991.SH",
+            "name": "全指医药",
+            "etf_code": "159938.SZ",
+            "etf_name": "医药卫生ETF",
+            "weight": 0.60,
+            "wk_bot_div_deg": 0.52,
+        }
+    ]
+
+    r_b7c = step_aw_paper_account(
+        "aw_global_chan_b7",
+        db_path=db_path,
+        start_date=dates[75],
+        up_to_date=last_d,
+        preloaded_nav_maps=nav_maps,
+        preloaded_macro_sigs=macro_sigs,
+        preloaded_dual_left_holdings=left_holdings,
+    )
+    r_a6c = step_aw_paper_account(
+        "aw_domestic_chan_a6",
+        db_path=db_path,
+        start_date=dates[75],
+        up_to_date=last_d,
+        preloaded_nav_maps=nav_maps,
+        preloaded_macro_sigs=macro_sigs,
+        preloaded_dual_left_holdings=left_holdings,
+    )
+    assert r_b7c["days_processed"] == 55
+    assert r_a6c["days_processed"] == 55
+
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS stock_info (code TEXT PRIMARY KEY, name TEXT, industry TEXT, area TEXT);
+            CREATE TABLE IF NOT EXISTS kline_data (
+                code TEXT, kl_type TEXT, date TEXT, timestamp TEXT,
+                open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL
+            );
+            """
+        )
+
+    dash = build_aw_paper_dashboard(account_id="aw_global_chan_b7", db_path=db_path)
+    assert dash["available"] is True
+    plan = dash["pending_plan"]
+    assert plan is not None
+    sp_act = next(a for a in plan["actions"] if a["sleeve"] == "US_SP500")
+    assert sp_act["wk_top_div_deg"] == pytest.approx(0.72)
+    assert sp_act["wk_top_triggered"] is True
+    assert sum(plan["target_weights"].values()) == pytest.approx(1.0, abs=1e-4)
+
+    # Look-through includes the left-side weekly bottom-divergence ETF and sums cleanly to ~1.0
+    lt_codes = {r["etf_code"] for r in dash["lookthrough_etfs"]}
+    assert "159938.SZ" in lt_codes
+    assert sum(r["weight"] for r in dash["lookthrough_etfs"]) == pytest.approx(1.0, abs=0.02)
+
+    from scripts.run_daily_allweather_sync import build_daily_order_sheet_markdown
+
+    md = build_daily_order_sheet_markdown(db_path=db_path, account_id="aw_global_chan_b7", capital=800_000.0)
+    assert "周顶背离切债" in md
+    assert "159938.SZ" in md
+    assert "左侧周线底背离" in md
