@@ -1,6 +1,22 @@
 const trackSwitcherEl = document.getElementById('track-switcher');
+const viewAwEl = document.getElementById('view-aw');
 const viewEtfEl = document.getElementById('view-etf');
 const viewStockEl = document.getElementById('view-stock');
+
+// All-Weather view elements
+const awAccountTabsEl = document.getElementById('aw-account-tabs');
+const awAccountDescEl = document.getElementById('aw-account-desc');
+const awKpiGridEl = document.getElementById('aw-kpi-grid');
+const awNavLegendEl = document.getElementById('aw-nav-legend');
+const awNavChartEl = document.getElementById('aw-nav-chart');
+const awLtMetaEl = document.getElementById('aw-lt-meta');
+const awLtBodyEl = document.getElementById('aw-lt-body');
+const awPlanMetaEl = document.getElementById('aw-plan-meta');
+const awPlanBodyEl = document.getElementById('aw-plan-body');
+const awRebMetaEl = document.getElementById('aw-reb-meta');
+const awRebBodyEl = document.getElementById('aw-reb-body');
+const btnAwStepEl = document.getElementById('btn-aw-step');
+const btnAwRefreshEl = document.getElementById('btn-aw-refresh');
 
 // ETF view elements
 const etfAccountTabsEl = document.getElementById('etf-account-tabs');
@@ -44,8 +60,9 @@ const btnRefreshEl = document.getElementById('btn-refresh');
 const initParams = new URLSearchParams(window.location.search);
 let currentAccountId = initParams.get('account_id') || '';
 let currentEtfAccountId = initParams.get('etf_account_id') || '';
+let currentAwAccountId = initParams.get('aw_account_id') || '';
 const STOCK_IDS = new Set(['top300_ind2_atr12', 'top300_ind3_ma40', 'second_ma40_watch', 'manual_live']);
-let currentTrack = initParams.get('tab') || (STOCK_IDS.has(currentAccountId) ? 'stock' : 'etf');
+let currentTrack = initParams.get('tab') || (STOCK_IDS.has(currentAccountId) ? 'stock' : (currentEtfAccountId ? 'etf' : 'aw'));
 
 function esc(v) {
   return String(v ?? '')
@@ -673,17 +690,203 @@ async function loadEtfDashboard() {
   renderEtfRebalances(data.recent_rebalances || []);
 }
 
+// ==================== Cross-Asset All-Weather Track ====================
+
+function renderAwAccountTabs(accounts, selectedId) {
+  awAccountTabsEl.innerHTML = (accounts || []).map(acc => {
+    const active = acc.id === selectedId ? ' active' : '';
+    return `
+      <button type="button" class="acc-tab${active}" data-aw-account-id="${esc(acc.id)}">
+        <div class="acc-tab-title">
+          <span>${esc(acc.name)}</span>
+          <span class="mode-badge aw">全天候</span>
+        </div>
+        <div class="acc-tab-sub">
+          净值 ${fmtNum(acc.equity, 0)} (<span class="${toneClass(acc.total_return)}">${fmtPct(acc.total_return, true)}</span>) · 再平衡 ${acc.rebalance_count}笔 · 截至 ${esc(acc.last_processed_date || '-')}
+        </div>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderAwKpis(sel) {
+  const k = sel.kpis || {};
+  awAccountDescEl.innerHTML = `
+    <strong>${esc(sel.name)}</strong>（${esc(sel.id)}） — ${esc(sel.description || '')}
+    <span style="margin-left:10px;color:#64748b;">运行区间: ${esc(sel.start_date || '待初始化')} ~ ${esc(sel.last_processed_date || '-')}（共 ${k.trading_days || 0} 交易日）</span>
+  `;
+
+  const rebSub = k.will_execute_next_open
+    ? '次日开盘将触发再平衡'
+    : `距下次定期再平衡 ${k.days_until_rebalance ?? '-'} 日 · 当前偏离 ${fmtPct(k.l1_drift)}`;
+  const cards = [
+    ['总权益', fmtNum(k.equity, 0), `初始资金 ${fmtNum(k.initial_capital, 0)}`, ''],
+    ['累计收益', fmtPct(k.total_return, true), `纯A股轮动: ${fmtPct(k.a_sector_return, true)} · 沪深300: ${fmtPct(k.csi300_return, true)}`, toneClass(k.total_return)],
+    ['夏普 / 超额夏普', fmtNum(k.sharpe_ratio, 2), `扣银华日利超额夏普: ${fmtNum(k.excess_sharpe_ratio, 2)}`, ''],
+    ['最大回撤', fmtPct(k.max_drawdown), `相对沪深300超额: ${fmtPct(k.excess_vs_csi300, true)}`, 'neg-num'],
+    ['累计再平衡 / 费用', `${k.rebalance_count || 0} 笔`, `累计费用: ¥${fmtNum(k.total_fees, 1)}（免印花税）`, ''],
+    ['再平衡状态', k.will_execute_next_open ? '次日执行' : `${k.days_until_rebalance ?? '-'} 交易日后`, rebSub, ''],
+  ];
+  awKpiGridEl.innerHTML = cards.map(([label, val, sub, cls]) => `
+    <div class="kpi">
+      <div class="kpi-label">${label}</div>
+      <div class="kpi-value ${cls}">${val}</div>
+      <div class="kpi-sub">${sub}</div>
+    </div>
+  `).join('');
+}
+
+function renderAwNavChart(navList) {
+  if (!navList || navList.length === 0) {
+    awNavLegendEl.textContent = '暂无每日净值记录';
+    awNavChartEl.innerHTML = '<div style="color:#94a3b8;font-size:13px;padding:18px;text-align:center;">尚无净值记录，请点击右上角「一键推进全天候 & 行业轮动」初始化。</div>';
+    return;
+  }
+  const latest = navList[navList.length - 1];
+  awNavLegendEl.textContent = `${navList[0].date} ~ ${latest.date}（${navList.length} 日） | 蓝实线: 跨资产全天候 (${fmtNum(latest.nav, 4)}) · 橙虚线: 纯A股行业轮动 (${latest.a_sector_nav ? fmtNum(latest.a_sector_nav, 4) : '-'}) · 灰虚线: 沪深300 (${latest.csi300_nav ? fmtNum(latest.csi300_nav, 4) : '-'})`;
+
+  const W = 960, H = 200, padL = 52, padR = 16, padT = 16, padB = 26;
+  const navVals = navList.map(p => Number(p.nav || 1.0));
+  const aVals = navList.map(p => (p.a_sector_nav != null ? Number(p.a_sector_nav) : null));
+  const csiVals = navList.map(p => (p.csi300_nav != null ? Number(p.csi300_nav) : null));
+  const allVals = [...navVals, ...aVals.filter(v => v !== null), ...csiVals.filter(v => v !== null), 1.0];
+  let minY = Math.min(...allVals), maxY = Math.max(...allVals);
+  if (maxY - minY < 0.01) { minY -= 0.01; maxY += 0.01; }
+  const margin = (maxY - minY) * 0.1;
+  minY -= margin; maxY += margin;
+
+  const xAt = i => padL + (navList.length === 1 ? (W - padL - padR) / 2 : (i / (navList.length - 1)) * (W - padL - padR));
+  const yAt = v => padT + ((maxY - v) / (maxY - minY)) * (H - padT - padB);
+
+  const navPts = navVals.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const aPts = aVals.map((v, i) => v == null ? null : `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).filter(Boolean).join(' ');
+  const csiPts = csiVals.map((v, i) => v == null ? null : `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).filter(Boolean).join(' ');
+  const baseY = yAt(1.0).toFixed(1);
+
+  awNavChartEl.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:200px;display:block;">
+      <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#cbd5e1" stroke-dasharray="4 4" />
+      <text x="6" y="${yAt(maxY) + 4}" font-size="11" fill="#64748b">${maxY.toFixed(3)}</text>
+      <text x="6" y="${Number(baseY) + 4}" font-size="11" fill="#64748b">1.000</text>
+      <text x="6" y="${yAt(minY) + 4}" font-size="11" fill="#64748b">${minY.toFixed(3)}</text>
+      ${csiPts ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3" points="${csiPts}" />` : ''}
+      ${aPts ? `<polyline fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4 3" points="${aPts}" />` : ''}
+      ${navList.length > 1
+        ? `<polyline fill="none" stroke="#2563eb" stroke-width="2.4" points="${navPts}" />`
+        : `<circle cx="${xAt(0)}" cy="${yAt(navVals[0])}" r="4.5" fill="#2563eb" />`}
+      <text x="${padL}" y="${H - 6}" font-size="11" fill="#64748b">${esc(navList[0].date)}</text>
+      <text x="${W - padR - 66}" y="${H - 6}" font-size="11" fill="#64748b">${esc(latest.date)}</text>
+    </svg>
+  `;
+}
+
+function renderAwLookthrough(rows, equity) {
+  awLtMetaEl.textContent = `共 ${rows.length} 只实盘场内 ETF（自动穿透 A 股 5-Tranche 行业轮动成分），合计权益 ¥${fmtNum(equity, 0)}`;
+  if (!rows || !rows.length) {
+    awLtBodyEl.innerHTML = '<tr><td colspan="5" class="empty-row">请先推进模拟盘以生成穿透清单。</td></tr>';
+    return;
+  }
+  awLtBodyEl.innerHTML = rows.map(r => {
+    const catPill = r.sleeve === 'A_Sector_5T'
+      ? '<span class="pill ok">' + esc(r.category) + '</span>'
+      : '<span class="pill muted">' + esc(r.category) + '</span>';
+    return `
+      <tr>
+        <td>${catPill}</td>
+        <td><a class="chart-link" href="${esc(r.chart_url)}" target="_blank"><span class="etf-tag">${esc(r.etf_code)} ${esc(r.etf_name)}</span></a></td>
+        <td style="color:#475569;">${esc(r.underlying_name)}</td>
+        <td style="font-weight:700;">${fmtPct(r.weight)}</td>
+        <td>¥${fmtNum(r.notional, 0)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderAwPlan(plan) {
+  if (!plan) {
+    awPlanMetaEl.textContent = '尚未生成';
+    awPlanBodyEl.innerHTML = '<tr><td colspan="7" class="empty-row">请点击「一键推进全天候 & 行业轮动」生成风险平价目标权重。</td></tr>';
+    return;
+  }
+  const execText = plan.will_execute_next_open
+    ? '⚡ 次日开盘执行再平衡'
+    : `距下次定期再平衡 ${plan.days_until_rebalance} 交易日`;
+  awPlanMetaEl.textContent = `截至 ${plan.signal_date} 收盘 | L1 总偏离 ${fmtPct(plan.l1_drift)} | ${execText}`;
+  const actions = plan.actions || [];
+  awPlanBodyEl.innerHTML = actions.map(a => {
+    const sidePill = a.side === 'buy'
+      ? '<span class="pill ok">增配</span>'
+      : (a.side === 'sell' ? '<span class="pill bad">减配</span>' : '<span class="pill muted">平衡</span>');
+    const maPill = a.above_ma60 ? '<span class="pill ok">站上MA60</span>' : '<span class="pill warn">弱于MA60</span>';
+    return `
+      <tr>
+        <td style="font-weight:700;">${esc(a.sleeve)}</td>
+        <td><a class="chart-link" href="${esc(a.chart_url || '#')}" target="_blank"><span class="etf-tag">${esc(a.etf_code)} ${esc(a.etf_name)}</span></a></td>
+        <td>${sidePill}</td>
+        <td>${fmtPct(a.current_weight)} → <strong>${fmtPct(a.target_weight)}</strong></td>
+        <td class="${toneClass(a.delta_weight)}" style="font-weight:700;">${fmtPct(a.delta_weight, true)} (¥${fmtNum(a.est_notional, 0)})</td>
+        <td>${a.vol60_ann != null ? fmtPct(a.vol60_ann) : '-'}</td>
+        <td>${maPill}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderAwRebalances(rows) {
+  awRebMetaEl.textContent = `最近 ${rows.length} 笔再平衡记录`;
+  if (!rows || !rows.length) {
+    awRebBodyEl.innerHTML = '<tr><td colspan="9" class="empty-row">暂无再平衡记录。</td></tr>';
+    return;
+  }
+  awRebBodyEl.innerHTML = rows.map(r => {
+    const sidePill = r.side === 'buy' ? '<span class="pill ok">买入</span>' : '<span class="pill bad">卖出</span>';
+    return `
+      <tr>
+        <td>${esc(r.exec_date)}</td>
+        <td>${esc(r.signal_date)}</td>
+        <td>${sidePill}</td>
+        <td>${esc(r.sleeve)}</td>
+        <td><span class="etf-tag">${esc(r.etf_code)} ${esc(r.etf_name)}</span></td>
+        <td>${fmtPct(r.prev_weight)} → <strong>${fmtPct(r.target_weight)}</strong> (${fmtPct(r.delta_weight, true)})</td>
+        <td>¥${fmtNum(r.notional, 0)}</td>
+        <td>¥${fmtNum(r.fee, 1)}</td>
+        <td class="reason-cell">${esc(r.reason || '-')}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function loadAwDashboard() {
+  showMsg('');
+  const qs = currentAwAccountId ? `?account_id=${encodeURIComponent(currentAwAccountId)}` : '';
+  const data = await apiJson(`/api/allweather-paper/dashboard${qs}`);
+  if (!data.available) {
+    showMsg(data.message || '全天候模拟盘暂不可用');
+    return;
+  }
+  currentAwAccountId = data.selected_account.id;
+  renderAwAccountTabs(data.accounts, currentAwAccountId);
+  renderAwKpis(data.selected_account);
+  renderAwNavChart(data.daily_nav || []);
+  renderAwLookthrough(data.lookthrough_etfs || [], (data.selected_account.kpis || {}).equity || 0);
+  renderAwPlan(data.pending_plan);
+  renderAwRebalances(data.recent_rebalances || []);
+}
+
 function switchTrack(track) {
-  currentTrack = track === 'stock' ? 'stock' : 'etf';
+  currentTrack = (track === 'stock' || track === 'etf') ? track : 'aw';
   trackSwitcherEl.querySelectorAll('.track-btn').forEach(b => {
     b.classList.toggle('active', b.getAttribute('data-track') === currentTrack);
   });
+  viewAwEl.style.display = currentTrack === 'aw' ? 'block' : 'none';
   viewEtfEl.style.display = currentTrack === 'etf' ? 'block' : 'none';
   viewStockEl.style.display = currentTrack === 'stock' ? 'block' : 'none';
   const url = new URL(window.location.href);
   url.searchParams.set('tab', currentTrack);
   window.history.replaceState({}, '', url);
-  if (currentTrack === 'etf') {
+  if (currentTrack === 'aw') {
+    loadAwDashboard().catch(e => showMsg(e.message, true));
+  } else if (currentTrack === 'etf') {
     loadEtfDashboard().catch(e => showMsg(e.message, true));
   } else {
     loadDashboard().catch(e => showMsg(e.message, true));
@@ -694,6 +897,38 @@ trackSwitcherEl.addEventListener('click', ev => {
   const btn = ev.target.closest('[data-track]');
   if (!btn) return;
   switchTrack(btn.getAttribute('data-track'));
+});
+
+awAccountTabsEl.addEventListener('click', ev => {
+  const btn = ev.target.closest('[data-aw-account-id]');
+  if (!btn) return;
+  currentAwAccountId = btn.getAttribute('data-aw-account-id');
+  const url = new URL(window.location.href);
+  url.searchParams.set('aw_account_id', currentAwAccountId);
+  window.history.replaceState({}, '', url);
+  loadAwDashboard().catch(e => showMsg(e.message, true));
+});
+
+btnAwRefreshEl.addEventListener('click', () => {
+  loadAwDashboard().catch(e => showMsg(e.message, true));
+});
+
+btnAwStepEl.addEventListener('click', async () => {
+  btnAwStepEl.disabled = true;
+  try {
+    const res = await apiJson('/api/allweather-paper/step', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: null }),
+    });
+    const summary = (res.results || []).map(r => `${r.account_id}: 推进${r.days_processed}日/再平衡${r.rebalances_executed}笔`).join('；');
+    await loadAwDashboard();
+    showMsg(`全天候模拟盘推进完成：${summary}`);
+  } catch (e) {
+    showMsg(e.message, true);
+  } finally {
+    btnAwStepEl.disabled = false;
+  }
 });
 
 etfAccountTabsEl.addEventListener('click', ev => {

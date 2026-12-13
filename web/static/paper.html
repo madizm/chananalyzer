@@ -34,6 +34,7 @@
     .mode-badge.auto { background: #dbeafe; color: #1d4ed8; }
     .mode-badge.manual { background: #fef3c7; color: #92400e; }
     .mode-badge.etf { background: #dcfce7; color: #15803d; }
+    .mode-badge.aw { background: #ede9fe; color: #6d28d9; }
     .track-switcher { display: inline-flex; gap: 6px; padding: 4px; background: #e2e8f0; border-radius: 8px; margin-bottom: 14px; }
     .track-btn { border: none; background: transparent; color: #334155; padding: 7px 14px; border-radius: 6px; font-size: 13px; font-weight: 700; cursor: pointer; }
     .track-btn.active { background: #fff; color: #0f172a; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12); }
@@ -93,14 +94,106 @@
   </header>
   <main>
     <div class="track-switcher" id="track-switcher">
-      <button type="button" class="track-btn active" data-track="etf">行业 ETF 轮动（5-Tranche 推荐）</button>
+      <button type="button" class="track-btn active" data-track="aw">跨资产全天候（A4/B4 推荐）</button>
+      <button type="button" class="track-btn" data-track="etf">行业 ETF 轮动（5-Tranche）</button>
       <button type="button" class="track-btn" data-track="stock">30M 个股买点模拟盘</button>
     </div>
 
     <div id="message"></div>
 
+    <!-- ==================== Cross-Asset All-Weather View ==================== -->
+    <div id="view-aw">
+      <div class="toolbar">
+        <div class="account-tabs" id="aw-account-tabs"></div>
+        <div class="actions">
+          <button type="button" class="btn" id="btn-aw-step">一键推进全天候 & 行业轮动</button>
+          <button type="button" class="btn secondary" id="btn-aw-refresh">刷新</button>
+        </div>
+      </div>
+
+      <div class="acc-desc" id="aw-account-desc"></div>
+      <section class="kpi-grid" id="aw-kpi-grid"></section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>净值曲线：跨资产全天候 vs 纯 A 股 5-Tranche 行业轮动 vs 沪深300</span>
+          <span class="panel-sub" id="aw-nav-legend"></span>
+        </div>
+        <div class="chart-box" id="aw-nav-chart"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>穿透底层场内 ETF 执行清单（Look-Through Real ETF Allocation）</span>
+          <span class="panel-sub" id="aw-lt-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>资产类别</th>
+                <th>场内可交易 ETF</th>
+                <th>底层说明</th>
+                <th>组合目标权重</th>
+                <th>预估配置金额（元）</th>
+              </tr>
+            </thead>
+            <tbody id="aw-lt-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>宏观大类风险平价监控 & 再平衡计划（Macro Sleeves & Drift）</span>
+          <span class="panel-sub" id="aw-plan-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>大类子仓</th>
+                <th>对应 ETF</th>
+                <th>方向</th>
+                <th>当前漂移权重 → 风险平价目标</th>
+                <th>权重差 / 预估金额</th>
+                <th>60D年化波动</th>
+                <th>MA60趋势</th>
+              </tr>
+            </thead>
+            <tbody id="aw-plan-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <span>历史大类再平衡成交台账（Recent All-Weather Rebalances）</span>
+          <span class="panel-sub" id="aw-reb-meta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>执行日</th>
+                <th>信号日</th>
+                <th>方向</th>
+                <th>大类子仓</th>
+                <th>对应 ETF</th>
+                <th>权重变动</th>
+                <th>成交金额</th>
+                <th>费用</th>
+                <th>原因</th>
+              </tr>
+            </thead>
+            <tbody id="aw-reb-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
     <!-- ==================== ETF 5-Tranche Rotation View ==================== -->
-    <div id="view-etf">
+    <div id="view-etf" style="display:none;">
       <div class="toolbar">
         <div class="account-tabs" id="etf-account-tabs"></div>
         <div class="actions">
@@ -358,6 +451,6 @@
     </section>
     </div>
   </main>
-  <script src="/static/paper.js?v=20261213-01"></script>
+  <script src="/static/paper.js?v=20261213-02"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from Debug.allweather_paper_trading import step_all_aw_paper_accounts
 from Debug.bsp_paper_trading import (
     close_paper_position,
     record_manual_fill,
@@ -14,6 +15,7 @@ from Debug.bsp_paper_trading import (
     step_all_paper_accounts,
 )
 from Debug.etf_paper_trading import step_all_etf_paper_accounts
+from .allweather_paper_payload import build_aw_paper_dashboard
 from .breadth_payload import METRICS, build_amount_share_payload, build_breadth_payload
 from .etf_paper_payload import build_etf_paper_dashboard
 from .rps_payload import build_rps_pool_payload
@@ -329,3 +331,34 @@ def etf_paper_step(payload: dict | None = Body(default=None)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"推进 ETF 模拟盘失败: {exc}") from exc
+
+
+@app.get("/api/allweather-paper/dashboard")
+def allweather_paper_dashboard(
+    account_id: str | None = Query(None, description="跨资产全天候模拟盘账户ID，不传则默认首个账户"),
+):
+    try:
+        return build_aw_paper_dashboard(account_id=account_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取全天候模拟盘看板失败: {exc}") from exc
+
+
+@app.post("/api/allweather-paper/step")
+def allweather_paper_step(payload: dict | None = Body(default=None)):
+    try:
+        body = payload or {}
+        acc_id = body.get("account_id")
+        start_date = body.get("start_date")
+        bootstrap_days = int(body.get("bootstrap_days") or 60)
+        # Keep underlying A-share 5-Tranche sleeve in sync so look-through ETF holdings stay fresh
+        step_all_etf_paper_accounts(account_id="etf_multimom_invvol_5t")
+        results = step_all_aw_paper_accounts(
+            account_id=acc_id,
+            start_date=start_date,
+            default_bootstrap_days=bootstrap_days,
+        )
+        return {"ok": True, "results": results}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"推进全天候模拟盘失败: {exc}") from exc

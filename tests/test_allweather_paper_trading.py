@@ -1,0 +1,121 @@
+"""Unit tests for Cross-Asset All-Weather Shadow Paper Trading engine & web dashboard payload."""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from Debug.allweather_paper_trading import (
+    init_default_aw_paper_accounts,
+    reset_aw_paper_account,
+    step_aw_paper_account,
+)
+from web.allweather_paper_payload import build_aw_paper_dashboard
+
+
+def _make_dates(n: int = 130, start: str = "2026-01-05") -> list[str]:
+    d0 = datetime.strptime(start, "%Y-%m-%d")
+    out = []
+    cur = d0
+    while len(out) < n:
+        if cur.weekday() < 5:
+            out.append(cur.strftime("%Y-%m-%d"))
+        cur += timedelta(days=1)
+    return out
+
+
+def _make_synthetic_nav_maps(dates: list[str]) -> dict[str, dict[str, float]]:
+    rng = np.random.default_rng(123)
+    n = len(dates)
+    a_r = 0.0008 + rng.normal(0.0, 0.015, size=n)
+    sp_r = 0.0005 + rng.normal(0.0, 0.011, size=n)
+    g_r = 0.0004 + rng.normal(0.0, 0.009, size=n)
+    b_r = 0.0002 + rng.normal(0.0, 0.002, size=n)
+    mmf_r = np.full(n, 0.00008)
+    csi_r = 0.0001 + rng.normal(0.0, 0.012, size=n)
+
+    def _to_map(rets):
+        nav = np.cumprod(1.0 + rets)
+        return {d: float(nav[i]) for i, d in enumerate(dates)}
+
+    return {
+        "A_Sector_5T": _to_map(a_r),
+        "US_SP500": _to_map(sp_r),
+        "Gold": _to_map(g_r),
+        "Bond_10Y": _to_map(b_r),
+        "Cash_MMF": _to_map(mmf_r),
+        "CN_CSI300": _to_map(csi_r),
+    }
+
+
+def test_aw_paper_init_step_idempotency_bond_cap_and_reset(tmp_path: Path):
+    db_path = tmp_path / "aw_paper.db"
+    dates = _make_dates(130)
+    nav_maps = _make_synthetic_nav_maps(dates)
+
+    created1 = init_default_aw_paper_accounts(db_path=db_path)
+    assert set(created1) == {"aw_global_rp_b4", "aw_domestic_rp_a4", "aw_global_trend_rp_b7"}
+    assert init_default_aw_paper_accounts(db_path=db_path) == []
+
+    # Step B4 over dates[70..100]
+    r1 = step_aw_paper_account(
+        "aw_global_rp_b4",
+        db_path=db_path,
+        start_date=dates[70],
+        up_to_date=dates[100],
+        preloaded_nav_maps=nav_maps,
+    )
+    assert r1["days_processed"] == 31
+    assert r1["rebalances_executed"] >= 4
+
+    # Idempotent repeat -> 0 days & 0 rebalances
+    r1_dup = step_aw_paper_account(
+        "aw_global_rp_b4",
+        db_path=db_path,
+        up_to_date=dates[100],
+        preloaded_nav_maps=nav_maps,
+    )
+    assert r1_dup["days_processed"] == 0
+    assert r1_dup["rebalances_executed"] == 0
+
+    # Continue stepping dates[101..129]
+    r2 = step_aw_paper_account(
+        "aw_global_rp_b4",
+        db_path=db_path,
+        up_to_date=dates[129],
+        preloaded_nav_maps=nav_maps,
+    )
+    assert r2["days_processed"] == 29
+
+    # Create minimal stock_info / kline_data so dashboard payload builds cleanly
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS stock_info (code TEXT PRIMARY KEY, name TEXT, industry TEXT, area TEXT);
+            CREATE TABLE IF NOT EXISTS kline_data (
+                code TEXT, kl_type TEXT, date TEXT, timestamp TEXT,
+                open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL
+            );
+            """
+        )
+
+    dash = build_aw_paper_dashboard(account_id="aw_global_rp_b4", db_path=db_path)
+    assert dash["available"] is True
+    assert dash["accounts"][0]["id"] == "aw_global_rp_b4"
+    assert dash["selected_account"]["kpis"]["trading_days"] == 60
+    # Target Bond_10Y weight must respect <= 40% cap on B4
+    plan = dash["pending_plan"]
+    assert plan is not None
+    assert plan["target_weights"]["Bond_10Y"] <= 0.400001
+    assert sum(plan["target_weights"].values()) == pytest.approx(1.0, abs=1e-4)
+    # Look-through weights must sum cleanly to ~1.0
+    assert sum(r["weight"] for r in dash["lookthrough_etfs"]) == pytest.approx(1.0, abs=0.01)
+
+    # Reset works cleanly
+    reset_aw_paper_account("aw_global_rp_b4", db_path=db_path)
+    dash_reset = build_aw_paper_dashboard(account_id="aw_global_rp_b4", db_path=db_path)
+    assert dash_reset["selected_account"]["kpis"]["trading_days"] == 0
+    assert dash_reset["selected_account"]["kpis"]["equity"] == pytest.approx(1_000_000.0)
