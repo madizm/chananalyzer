@@ -220,6 +220,7 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
     assert cb["adaptive_left_weight"] == pytest.approx(0.30)
     assert cb["top_breadth_triggered"] is True
     assert cb["zs_below_triggered"] is False
+    assert plan["dual_left_holdings"][0]["chart_url"].startswith("/chart?")
 
     # Look-through includes the left-side weekly bottom-divergence ETF and sums cleanly to ~1.0
     lt_codes = {r["etf_code"] for r in dash["lookthrough_etfs"]}

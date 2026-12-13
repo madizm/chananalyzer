@@ -304,6 +304,9 @@ def build_aw_paper_dashboard(
     if pending_plan and pending_plan.get("actions"):
         for act in pending_plan["actions"]:
             act["chart_url"] = _day_chart_url(act.get("etf_code") or "")
+    if pending_plan and pending_plan.get("dual_left_holdings"):
+        for lh in pending_plan["dual_left_holdings"]:
+            lh["chart_url"] = _day_chart_url(lh.get("code") or "")
 
     # Use live current weights if initialized, else target weights from pending plan
     eff_macro_w = cur_weights if cur_weights else ((pending_plan or {}).get("target_weights") or {})

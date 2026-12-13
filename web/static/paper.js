@@ -14,6 +14,7 @@ const awLtBodyEl = document.getElementById('aw-lt-body');
 const awBreadthPanelEl = document.getElementById('aw-breadth-panel');
 const awBreadthMetaEl = document.getElementById('aw-breadth-meta');
 const awBreadthGridEl = document.getElementById('aw-breadth-grid');
+const awLeftSectorsEl = document.getElementById('aw-left-sectors');
 const awPlanMetaEl = document.getElementById('aw-plan-meta');
 const awPlanBodyEl = document.getElementById('aw-plan-body');
 const awRebMetaEl = document.getElementById('aw-reb-meta');
@@ -810,7 +811,7 @@ function renderAwLookthrough(rows, equity) {
   }).join('');
 }
 
-function renderAwBreadth(cb) {
+function renderAwBreadth(cb, plan) {
   if (!awBreadthPanelEl) return;
   if (!cb) {
     awBreadthPanelEl.style.display = 'none';
@@ -834,6 +835,26 @@ function renderAwBreadth(cb) {
       <div class="kpi-sub">${sub}</div>
     </div>
   `).join('');
+
+  if (awLeftSectorsEl) {
+    const leftList = (plan && plan.dual_left_holdings) ? plan.dual_left_holdings : [];
+    const tw = (plan && plan.target_weights) ? plan.target_weights : {};
+    const aW = Number(tw.A_Adapt_5T ?? tw.A_Dual_5T ?? 0);
+    const note = aW <= 1e-4 ? '（当前 A 股弱于 MA60 暂为 0% 观望，站上 MA60 后自动按左翼权重介入）' : '';
+    const header = `<span style="font-weight:700;color:#475569;">当前周底背离候选行业${note}：</span>`;
+    if (!leftList.length) {
+      awLeftSectorsEl.innerHTML = `${header}<span style="color:#64748b;">暂无满足周线底背离 >= 0.35 的行业（左翼预算停泊 511880.SH 银华日利）</span>`;
+    } else {
+      const items = leftList.map(h => {
+        const divTxt = Number(h.wk_bot_div_deg || 0).toFixed(3);
+        const wTxt = fmtPct(h.weight);
+        return `<a class="chart-link" href="${esc(h.chart_url || '#')}" target="_blank" style="text-decoration:none;">
+          <span class="pill warn" style="font-weight:600;">${esc(h.etf_code)} ${esc(h.etf_name)} · ${esc(h.name)} (${esc(h.code)}) | 左翼 ${wTxt} · 周底背离 ${divTxt}</span>
+        </a>`;
+      }).join('');
+      awLeftSectorsEl.innerHTML = header + items;
+    }
+  }
 }
 
 function renderAwPlan(plan) {
@@ -909,7 +930,7 @@ async function loadAwDashboard() {
   renderAwKpis(data.selected_account);
   renderAwNavChart(data.daily_nav || []);
   renderAwLookthrough(data.lookthrough_etfs || [], (data.selected_account.kpis || {}).equity || 0);
-  renderAwBreadth(data.chan_breadth || null);
+  renderAwBreadth(data.chan_breadth || null, data.pending_plan || null);
   renderAwPlan(data.pending_plan);
   renderAwRebalances(data.recent_rebalances || []);
 }
