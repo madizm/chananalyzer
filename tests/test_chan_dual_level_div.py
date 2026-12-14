@@ -1,0 +1,133 @@
+"""Unit tests for Dual-Level Divergence Trading Engine (`Big × Sub`)."""
+from __future__ import annotations
+
+import pytest
+
+from Debug.chan_dual_level_div import (
+    DualBar,
+    DualDivConfig,
+    aggregate_30m_to_60m_bars,
+    check_dual_entry,
+    check_dual_exit_target_weight,
+    run_dual_level_portfolio_rotation,
+    run_dual_level_single_asset_backtest,
+)
+from Debug.chan_t0_intraday import IntradayBar
+
+
+def test_aggregate_30m_to_60m_bars_exact_ohlcv():
+    b30 = [
+        IntradayBar("2026-01-05 10:00", "2026-01-05", 10.0, 10.5, 9.8, 10.2, 100.0),
+        IntradayBar("2026-01-05 10:30", "2026-01-05", 10.2, 10.8, 10.1, 10.6, 150.0),
+        IntradayBar("2026-01-05 11:00", "2026-01-05", 10.6, 10.7, 10.3, 10.4, 80.0),
+        IntradayBar("2026-01-05 11:30", "2026-01-05", 10.4, 10.9, 10.2, 10.7, 120.0),
+    ]
+    b60 = aggregate_30m_to_60m_bars(b30)
+    assert len(b60) == 2
+    assert b60[0].ts == "2026-01-05 10:30"
+    assert b60[0].open == 10.0 and b60[0].high == 10.8 and b60[0].low == 9.8 and b60[0].close == 10.6
+    assert b60[0].volume == pytest.approx(250.0)
+    assert b60[1].ts == "2026-01-05 11:30"
+    assert b60[1].open == 10.6 and b60[1].close == 10.7
+
+
+def test_entry_exit_rules_and_t1_lock():
+    cfg = DualDivConfig(
+        entry_mode="B1_and_B2",
+        big_trend_def="bi_up",
+        exit_mode="staged_50_100",
+        sub_bot_thr=0.35,
+        big_bot_thr=0.30,
+        sub_top_thr=0.35,
+        big_top_thr=0.45,
+        one_way_cost=0.0,
+        enforce_t1=True,
+    )
+    b1_bar = DualBar("2026-01-05 10:30", "2026-01-05", 10, 10, 10, 10, 1.0, True, 0.0, 0.0, 0.40, 0.0)
+    b2_bar = DualBar("2026-01-05 11:30", "2026-01-05", 10, 10, 10, 10, -1.0, False, 0.35, 0.0, 0.40, 0.0)
+    no_bar = DualBar("2026-01-05 14:00", "2026-01-05", 10, 10, 10, 10, -1.0, False, 0.10, 0.0, 0.40, 0.0)
+    assert check_dual_entry(b1_bar, cfg) == (True, "B1")
+    assert check_dual_entry(b2_bar, cfg) == (True, "B2")
+    assert check_dual_entry(no_bar, cfg) == (False, "")
+
+    sub_top_bar = DualBar("2026-01-06 10:30", "2026-01-06", 11, 11, 11, 11, 1.0, True, 0.0, 0.10, 0.0, 0.40)
+    big_top_bar = DualBar("2026-01-06 11:30", "2026-01-06", 11, 11, 11, 11, 1.0, True, 0.0, 0.50, 0.0, 0.10)
+    assert check_dual_exit_target_weight(sub_top_bar, 1.0, cfg) == 0.5
+    assert check_dual_exit_target_weight(big_top_bar, 0.5, cfg) == 0.0
+
+    # End-to-end single-asset & portfolio T+1 lock check: buy at 11:30 open on Day 1, sub_top at 11:30 close cannot sell at 14:00 open same day!
+    bars = [
+        DualBar("2026-01-05 10:30", "2026-01-05", 10.0, 10.0, 10.0, 10.0, 1.0, True, 0.0, 0.0, 0.50, 0.0),  # signal B1
+        DualBar("2026-01-05 11:30", "2026-01-05", 10.0, 10.5, 10.0, 10.5, 1.0, True, 0.0, 0.0, 0.0, 0.50),  # enter@10.0, signal sub_top!
+        DualBar("2026-01-05 14:00", "2026-01-05", 10.5, 11.0, 10.5, 11.0, 1.0, True, 0.0, 0.0, 0.0, 0.50),  # T+1 locked!
+        DualBar("2026-01-06 10:30", "2026-01-06", 11.0, 11.0, 11.0, 11.0, 1.0, True, 0.0, 0.0, 0.0, 0.0),   # sell@11.0!
+        DualBar("2026-01-06 11:30", "2026-01-06", 11.0, 11.0, 11.0, 11.0, 1.0, True, 0.0, 0.0, 0.0, 0.0),
+    ]
+    cfg_sub = DualDivConfig(entry_mode="B1_only", big_trend_def="bi_up", exit_mode="sub_top", one_way_cost=0.0, enforce_t1=True)
+    res = run_dual_level_single_asset_backtest(bars, cfg_sub, start_idx=0, bars_per_day=4)
+    assert res["n_trades"] == 1
+    assert res["trades"][0]["exit_ts"] == "2026-01-06 10:30"
+    assert res["trades"][0]["net_return"] == pytest.approx(0.10, abs=1e-6)
+
+    # Portfolio rotation works cleanly on multiple symbols
+    pres = run_dual_level_portfolio_rotation({"A": bars, "B": bars}, cfg_sub, max_positions=2, bars_per_day=4)
+    assert pres["n_trades"] >= 2
+    assert pres["daily_nav"][-1] > 1.05
+
+
+def test_buy_point_falsification_hard_stop_exits_on_new_low_and_big_flip():
+    # Enter on Day 1 open (10.0) with entry struct_low = 9.50; Day 2 closes at 9.30 (< 9.50) -> falsified! Exits Day 3 open (9.20)
+    bars = [
+        DualBar("2026-01-05", "2026-01-05", 9.8, 10.0, 9.6, 9.9, 1.0, True, 0.0, 0.0, 0.45, 0.0, struct_low=9.50, atr20=0.3),
+        DualBar("2026-01-06", "2026-01-06", 10.0, 10.1, 9.6, 9.7, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.50, atr20=0.3),
+        DualBar("2026-01-07", "2026-01-07", 9.7, 9.8, 9.2, 9.3, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.20, atr20=0.3),  # breaks 9.50!
+        DualBar("2026-01-08", "2026-01-08", 9.2, 9.3, 8.0, 8.1, -1.0, False, 0.0, 0.0, 0.0, 0.0, struct_low=8.00, atr20=0.3),  # exits@9.20, avoids crash to 8.10!
+        DualBar("2026-01-09", "2026-01-09", 8.1, 8.2, 7.5, 7.6, -1.0, False, 0.0, 0.0, 0.0, 0.0, struct_low=7.50, atr20=0.3),
+    ]
+    cfg_stop = DualDivConfig(
+        entry_mode="B1_only", big_trend_def="bi_up", exit_mode="big_top",
+        stop_mode="struct_low", stop_buffer=0.0, one_way_cost=0.0, enforce_t1=True,
+    )
+    res_stop = run_dual_level_single_asset_backtest(bars, cfg_stop, start_idx=0, bars_per_day=1)
+    assert res_stop["n_stops"] == 1
+    assert res_stop["trades"][0]["exit_reason"] == "STOP_STRUCT_LOW"
+    assert res_stop["trades"][0]["exit_ts"] == "2026-01-08"
+    assert res_stop["trades"][0]["net_return"] == pytest.approx(-0.08, abs=1e-6)  # 9.2 / 10.0 - 1
+
+    # Without stop, holds through crash to 7.60 (-24%)
+    cfg_none = DualDivConfig(
+        entry_mode="B1_only", big_trend_def="bi_up", exit_mode="big_top",
+        stop_mode="none", one_way_cost=0.0, enforce_t1=True,
+    )
+    res_none = run_dual_level_single_asset_backtest(bars, cfg_none, start_idx=0, bars_per_day=1)
+    assert res_none["n_stops"] == 0
+    assert res_none["trades"][0]["net_return"] == pytest.approx(-0.24, abs=1e-6)
+
+    # Portfolio rotation also enforces falsification stop cleanly
+    pres = run_dual_level_portfolio_rotation({"A": bars}, cfg_stop, max_positions=1, bars_per_day=1)
+    assert pres["n_stops"] == 1
+    assert pres["daily_nav"][-1] == pytest.approx(0.92, abs=1e-4)
+
+
+def test_portfolio_rotation_caps_new_slot_weights_without_leverage():
+    # Slot A enters Day 1 at 50% weight and doubles (drifts to 66.67% weight) while idle cash sits at 33.33%;
+    # Slot B then triggers on Day 1 close -> enters Day 2 open capped to remaining cash (33.33%), NEVER 50%!
+    # On Day 3 B rises +50% -> portfolio gain must be 33.33% * 50% = +16.67% (NAV 1.50 -> 1.75), NOT 1.50 * 1.25 = 1.875!
+    bars_a = [
+        DualBar("2026-01-05", "2026-01-05", 10.0, 10.0, 10.0, 10.0, 1.0, True, 0.0, 0.0, 0.50, 0.0, struct_low=9.0),
+        DualBar("2026-01-06", "2026-01-06", 10.0, 20.0, 10.0, 20.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+        DualBar("2026-01-07", "2026-01-07", 20.0, 20.0, 20.0, 20.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+        DualBar("2026-01-08", "2026-01-08", 20.0, 20.0, 20.0, 20.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+        DualBar("2026-01-09", "2026-01-09", 20.0, 20.0, 20.0, 20.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+    ]
+    bars_b = [
+        DualBar("2026-01-05", "2026-01-05", 10.0, 10.0, 10.0, 10.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+        DualBar("2026-01-06", "2026-01-06", 10.0, 10.0, 10.0, 10.0, 1.0, True, 0.0, 0.0, 0.50, 0.0, struct_low=9.0),
+        DualBar("2026-01-07", "2026-01-07", 10.0, 10.0, 10.0, 10.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+        DualBar("2026-01-08", "2026-01-08", 10.0, 15.0, 10.0, 15.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+        DualBar("2026-01-09", "2026-01-09", 15.0, 15.0, 15.0, 15.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.0),
+    ]
+    cfg = DualDivConfig(entry_mode="B1_only", big_trend_def="bi_up", exit_mode="big_top", stop_mode="none", one_way_cost=0.0)
+    pres = run_dual_level_portfolio_rotation({"A": bars_a, "B": bars_b}, cfg, max_positions=2, bars_per_day=1)
+    assert pres["avg_exposure"] <= 1.0 + 1e-9
+    assert pres["daily_nav"][-1] == pytest.approx(1.75, abs=1e-4)
