@@ -26,6 +26,7 @@ ACCOUNT_SORT_ORDER = {
     "aw_global_chan_b7": 2,
     "aw_domestic_rp_a4": 3,
     "aw_domestic_chan_a6": 4,
+    "aw_pure_chan_dual_div": 5,
 }
 
 
@@ -108,8 +109,9 @@ def _build_lookthrough_etf_allocation(
     rows: List[Dict[str, Any]] = []
 
     # Direct non-A-sector ETFs (Gold, 10Y Bond, S&P 500, etc.)
+    _a_sleeves = ("A_Sector_5T", "A_Dual_5T", "A_Adapt_5T", "A_Hybrid_v3", "A_PureChan_S6")
     for sleeve, w in macro_weights.items():
-        if sleeve in ("A_Sector_5T", "A_Dual_5T", "A_Adapt_5T") or w <= 1e-4:
+        if sleeve in _a_sleeves or w <= 1e-4:
             continue
         etf_c, etf_n = SLEEVE_ETF_META.get(sleeve, (sleeve, sleeve))
         rows.append(
@@ -125,22 +127,73 @@ def _build_lookthrough_etf_allocation(
             }
         )
 
-    # Expand `A_Sector_5T` / `A_Dual_5T` / `A_Adapt_5T` weight
+    # Expand Pure-Chan Dual-Level Event-Driven sleeve (`A_PureChan_S6`)
+    pure_chan_wt = float(macro_weights.get("A_PureChan_S6", 0.0))
+    if pure_chan_wt > 1e-4:
+        ce = (pending_plan or {}).get("chan_event") or {}
+        pos_list = ce.get("positions") or []
+        inv_sum = 0.0
+        for p in pos_list:
+            pw = float(p.get("weight") or 0.0)
+            eff_w = pure_chan_wt * pw
+            if eff_w <= 1e-4:
+                continue
+            inv_sum += pw
+            tag = p.get("entry_tag", "B1")
+            stop_p = p.get("stop_price")
+            ep = p.get("entry_price")
+            hd = p.get("hold_days", 0)
+            act = p.get("next_action", "HOLD")
+            act_txt = f" · ⚡次日{act}" if act != "HOLD" else ""
+            rows.append(
+                {
+                    "category": f"纯缠论事件·{tag}持仓({p.get('stage', '100%')})",
+                    "sleeve": "A_PureChan_S6",
+                    "etf_code": p.get("etf_code") or p.get("code"),
+                    "etf_name": p.get("etf_name") or p.get("name"),
+                    "underlying_name": f"{p.get('name')} ({p.get('code')}) | 成本 {ep} · 止损 {stop_p} · 持{hd}日{act_txt}",
+                    "weight": round(eff_w, 4),
+                    "notional": round(eff_w * equity, 2),
+                    "chart_url": _day_chart_url(p.get("code") or ""),
+                }
+            )
+        idle_w = pure_chan_wt * max(0.0, 1.0 - inv_sum)
+        if idle_w > 0.005:
+            rows.append(
+                {
+                    "category": "纯缠论闲置席位停泊",
+                    "sleeve": "A_PureChan_S6",
+                    "etf_code": "511260.SH",
+                    "etf_name": "10年国债ETF",
+                    "underlying_name": "未触发B1/B2或止损后腾出席位自动停泊10年国债",
+                    "weight": round(idle_w, 4),
+                    "notional": round(idle_w * equity, 2),
+                    "chart_url": _day_chart_url("511260.SH"),
+                }
+            )
+
+    # Expand `A_Sector_5T` / `A_Dual_5T` / `A_Adapt_5T` / `A_Hybrid_v3` weight
     a_wt = float(macro_weights.get("A_Sector_5T", 0.0))
     a_dual_wt = float(macro_weights.get("A_Dual_5T", 0.0))
     a_adapt_wt = float(macro_weights.get("A_Adapt_5T", 0.0))
-    is_adapt = a_adapt_wt > 1e-4
+    a_hyb_wt = float(macro_weights.get("A_Hybrid_v3", 0.0))
+    is_hybrid = a_hyb_wt > 1e-4
+    is_adapt = is_hybrid or (a_adapt_wt > 1e-4)
     is_dual = is_adapt or (a_dual_wt > 1e-4)
-    eff_a_sleeve = "A_Adapt_5T" if is_adapt else ("A_Dual_5T" if a_dual_wt > 1e-4 else "A_Sector_5T")
-    eff_a_total = a_adapt_wt if is_adapt else (a_dual_wt if a_dual_wt > 1e-4 else a_wt)
+    eff_a_sleeve = "A_Hybrid_v3" if is_hybrid else ("A_Adapt_5T" if a_adapt_wt > 1e-4 else ("A_Dual_5T" if a_dual_wt > 1e-4 else "A_Sector_5T"))
+    eff_a_total = a_hyb_wt if is_hybrid else (a_adapt_wt if a_adapt_wt > 1e-4 else (a_dual_wt if a_dual_wt > 1e-4 else a_wt))
 
     if eff_a_total > 1e-4:
+        b2_frac = float((pending_plan or {}).get("dual_b2_weight", 0.25)) if is_hybrid else 0.0
+        adapt_total = eff_a_total * (1.0 - b2_frac)
+        b2_total = eff_a_total * b2_frac
+
         default_lf = 0.0 if is_adapt else 0.25
         left_frac = float((pending_plan or {}).get("dual_left_weight", default_lf)) if is_dual else 0.0
         right_pct_i = int(round((1.0 - left_frac) * 100))
         left_pct_i = int(round(left_frac * 100))
-        right_wt = eff_a_total * (1.0 - left_frac)
-        left_wt = eff_a_total * left_frac
+        right_wt = adapt_total * (1.0 - left_frac)
+        left_wt = adapt_total * left_frac
         cash_total = 0.0
 
         # 1) Right-side 5-Tranche MultiMom leg
@@ -210,6 +263,48 @@ def _build_lookthrough_etf_allocation(
                     }
                 )
             cash_total += left_wt * max(0.0, 1.0 - left_invested)
+
+        # 3) Third-wing: Event-Driven Dual-Level B2 Resonance with Falsification Stop (for `A_Hybrid_v3`)
+        if is_hybrid and b2_total > 1e-4:
+            ce = (pending_plan or {}).get("chan_event") or {}
+            b2_pos = ce.get("positions") or []
+            b2_inv = 0.0
+            b2_pct_i = int(round(b2_frac * 100))
+            for p in b2_pos:
+                pw = float(p.get("weight") or 0.0)
+                eff_w = b2_total * pw
+                if eff_w <= 1e-4:
+                    continue
+                b2_inv += pw
+                stop_p = p.get("stop_price")
+                ep = p.get("entry_price")
+                hd = p.get("hold_days", 0)
+                rows.append(
+                    {
+                        "category": f"A股三擎·周×日B2共振({b2_pct_i}%)",
+                        "sleeve": eff_a_sleeve,
+                        "etf_code": p.get("etf_code") or p.get("code"),
+                        "etf_name": p.get("etf_name") or p.get("name"),
+                        "underlying_name": f"{p.get('name')} ({p.get('code')}) | 成本 {ep} · 止损 {stop_p} · 持{hd}日",
+                        "weight": round(eff_w, 4),
+                        "notional": round(eff_w * equity, 2),
+                        "chart_url": _day_chart_url(p.get("code") or ""),
+                    }
+                )
+            b2_idle = b2_total * max(0.0, 1.0 - b2_inv)
+            if b2_idle > 0.005:
+                rows.append(
+                    {
+                        "category": f"A股三擎·B2闲置停泊国债({b2_pct_i}%)",
+                        "sleeve": eff_a_sleeve,
+                        "etf_code": "511260.SH",
+                        "etf_name": "10年国债ETF",
+                        "underlying_name": "B2大底共振未满仓席位自动停泊10年国债",
+                        "weight": round(b2_idle, 4),
+                        "notional": round(b2_idle * equity, 2),
+                        "chart_url": _day_chart_url("511260.SH"),
+                    }
+                )
 
         if cash_total > 0.005:
             rows.append(
@@ -307,6 +402,12 @@ def build_aw_paper_dashboard(
     if pending_plan and pending_plan.get("dual_left_holdings"):
         for lh in pending_plan["dual_left_holdings"]:
             lh["chart_url"] = _day_chart_url(lh.get("code") or "")
+    if pending_plan and pending_plan.get("chan_event"):
+        ce = pending_plan["chan_event"]
+        for p in ce.get("positions") or []:
+            p["chart_url"] = _day_chart_url(p.get("code") or "")
+        for p in ce.get("new_entries") or []:
+            p["chart_url"] = _day_chart_url(p.get("code") or "")
 
     # Use live current weights if initialized, else target weights from pending plan
     eff_macro_w = cur_weights if cur_weights else ((pending_plan or {}).get("target_weights") or {})

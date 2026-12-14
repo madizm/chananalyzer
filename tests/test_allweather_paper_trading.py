@@ -42,10 +42,14 @@ def _make_synthetic_nav_maps(dates: list[str]) -> dict[str, dict[str, float]]:
         return {d: float(nav[i]) for i, d in enumerate(dates)}
 
     a_dual_r = 0.75 * a_r + 0.25 * (0.0004 + rng.normal(0.0, 0.008, size=n))
+    a_chan_r = 0.0006 + rng.normal(0.0, 0.010, size=n)
+    a_hyb_r = 0.75 * a_dual_r + 0.25 * a_chan_r
     return {
         "A_Sector_5T": _to_map(a_r),
         "A_Dual_5T": _to_map(a_dual_r),
         "A_Adapt_5T": _to_map(a_dual_r),
+        "A_Hybrid_v3": _to_map(a_hyb_r),
+        "A_PureChan_S6": _to_map(a_chan_r),
         "US_SP500": _to_map(sp_r),
         "Gold": _to_map(g_r),
         "Bond_10Y": _to_map(b_r),
@@ -66,6 +70,7 @@ def test_aw_paper_init_step_idempotency_bond_cap_and_reset(tmp_path: Path):
         "aw_global_trend_rp_b7",
         "aw_global_chan_b7",
         "aw_domestic_chan_a6",
+        "aw_pure_chan_dual_div",
     }
     assert init_default_aw_paper_accounts(db_path=db_path) == []
 
@@ -146,6 +151,7 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
     last_d = dates[-1]
     macro_sigs = {
         "A_Adapt_5T": {d: {"wk_top_div_deg": 0.15} for d in dates},
+        "A_Hybrid_v3": {d: {"wk_top_div_deg": 0.15} for d in dates},
         "US_SP500": {d: {"wk_top_div_deg": 0.72 if d == last_d else 0.0} for d in dates},
         "Gold": {d: {"wk_top_div_deg": 0.0} for d in dates},
     }
@@ -170,6 +176,52 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
             "wk_bot_div_deg": 0.52,
         }
     ]
+    chan_event_details = {
+        "A_Hybrid_v3": {
+            "latest_date": last_d,
+            "positions": [
+                {
+                    "code": "399967.SZ",
+                    "name": "中证军工",
+                    "etf_code": "512660.SH",
+                    "etf_name": "军工ETF",
+                    "weight": 0.3333,
+                    "entry_tag": "B2",
+                    "entry_date": dates[-10],
+                    "entry_price": 1.10,
+                    "stop_price": 1.02,
+                    "close": 1.18,
+                    "hold_days": 10,
+                    "stage": "100%",
+                    "next_action": "HOLD",
+                }
+            ],
+            "new_entries": [],
+            "idle_weight": 0.6667,
+        },
+        "A_PureChan_S6": {
+            "latest_date": last_d,
+            "positions": [
+                {
+                    "code": "399967.SZ",
+                    "name": "中证军工",
+                    "etf_code": "512660.SH",
+                    "etf_name": "军工ETF",
+                    "weight": 0.3333,
+                    "entry_tag": "B2",
+                    "entry_date": dates[-10],
+                    "entry_price": 1.10,
+                    "stop_price": 1.02,
+                    "close": 1.18,
+                    "hold_days": 10,
+                    "stage": "100%",
+                    "next_action": "HOLD",
+                }
+            ],
+            "new_entries": [],
+            "idle_weight": 0.6667,
+        },
+    }
 
     r_b7c = step_aw_paper_account(
         "aw_global_chan_b7",
@@ -180,6 +232,7 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
         preloaded_macro_sigs=macro_sigs,
         preloaded_dual_left_holdings=left_holdings,
         preloaded_breadth_by_date=breadth_by_date,
+        preloaded_chan_event_details=chan_event_details,
     )
     r_a6c = step_aw_paper_account(
         "aw_domestic_chan_a6",
@@ -190,9 +243,22 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
         preloaded_macro_sigs=macro_sigs,
         preloaded_dual_left_holdings=left_holdings,
         preloaded_breadth_by_date=breadth_by_date,
+        preloaded_chan_event_details=chan_event_details,
+    )
+    r_pc = step_aw_paper_account(
+        "aw_pure_chan_dual_div",
+        db_path=db_path,
+        start_date=dates[75],
+        up_to_date=last_d,
+        preloaded_nav_maps=nav_maps,
+        preloaded_macro_sigs=macro_sigs,
+        preloaded_dual_left_holdings=left_holdings,
+        preloaded_breadth_by_date=breadth_by_date,
+        preloaded_chan_event_details=chan_event_details,
     )
     assert r_b7c["days_processed"] == 55
     assert r_a6c["days_processed"] == 55
+    assert r_pc["days_processed"] == 55
 
     with sqlite3.connect(db_path) as conn:
         conn.executescript(
@@ -222,10 +288,19 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
     assert cb["zs_below_triggered"] is False
     assert plan["dual_left_holdings"][0]["chart_url"].startswith("/chart?")
 
-    # Look-through includes the left-side weekly bottom-divergence ETF and sums cleanly to ~1.0
+    # Look-through includes both the left-side WkBotDiv ETF and the B2 resonance event ETF, summing cleanly to ~1.0
     lt_codes = {r["etf_code"] for r in dash["lookthrough_etfs"]}
     assert "159938.SZ" in lt_codes
+    assert "512660.SH" in lt_codes
+    assert plan["chan_event"]["positions"][0]["chart_url"].startswith("/chart?")
     assert sum(r["weight"] for r in dash["lookthrough_etfs"]) == pytest.approx(1.0, abs=0.02)
+
+    # Pure-Chan standalone account look-through shows held B2 ETF + idle 10Y Treasury parking
+    dash_pc = build_aw_paper_dashboard(account_id="aw_pure_chan_dual_div", db_path=db_path)
+    assert dash_pc["available"] is True
+    pc_codes = {r["etf_code"] for r in dash_pc["lookthrough_etfs"]}
+    assert "512660.SH" in pc_codes and "511260.SH" in pc_codes
+    assert sum(r["weight"] for r in dash_pc["lookthrough_etfs"]) == pytest.approx(1.0, abs=0.01)
 
     from scripts.run_daily_allweather_sync import build_daily_order_sheet_markdown
 

@@ -187,15 +187,18 @@ def build_daily_order_sheet_markdown(
         ])
         sec_num += 1
 
-    # Underlying A-share 5-Tranche tomorrow open action (supports `A_Sector_5T`, `A_Dual_5T`, `A_Adapt_5T`)
+    # Underlying A-share 5-Tranche tomorrow open action (supports `A_Sector_5T`, `A_Dual_5T`, `A_Adapt_5T`, `A_Hybrid_v3`)
     etf_plan = etf_dash.get("pending_plan") if etf_dash.get("available") else None
     tw_map = plan.get("target_weights") or {}
-    is_adapt = "A_Adapt_5T" in tw_map
+    is_hybrid = "A_Hybrid_v3" in tw_map
+    is_adapt = is_hybrid or ("A_Adapt_5T" in tw_map)
     is_dual = is_adapt or ("A_Dual_5T" in tw_map)
-    a_key = "A_Adapt_5T" if is_adapt else ("A_Dual_5T" if "A_Dual_5T" in tw_map else "A_Sector_5T")
+    a_key = "A_Hybrid_v3" if is_hybrid else ("A_Adapt_5T" if "A_Adapt_5T" in tw_map else ("A_Dual_5T" if "A_Dual_5T" in tw_map else "A_Sector_5T"))
+    b2_frac = float(plan.get("dual_b2_weight", 0.25)) if is_hybrid else 0.0
     left_frac = float(plan.get("dual_left_weight", 0.0 if is_adapt else 0.25)) if is_dual else 0.0
     a_total_w = float(tw_map.get(a_key, 0.0))
-    a_wt = a_total_w * (1.0 - left_frac)
+    adapt_total_w = a_total_w * (1.0 - b2_frac)
+    a_wt = adapt_total_w * (1.0 - left_frac)
     if etf_plan and a_wt > 1e-4:
         tranche_budget = (capital * a_wt) / 5.0
         r_pct = int(round((1.0 - left_frac) * 100))
@@ -218,7 +221,7 @@ def build_daily_order_sheet_markdown(
         sec_num += 1
 
     if is_dual:
-        left_budget = capital * a_total_w * left_frac
+        left_budget = capital * adapt_total_w * left_frac
         l_pct = int(round(left_frac * 100))
         left_holdings = plan.get("dual_left_holdings") or []
         lines.extend([
@@ -239,6 +242,35 @@ def build_daily_order_sheet_markdown(
                 )
         else:
             lines.append("- 当前无满足 `wk_bot_div_deg >= 0.35` 的周线底背离行业，本左翼预算暂存 `511880.SH` 银华日利（或现金）。")
+        sec_num += 1
+
+    ce = plan.get("chan_event")
+    if ce:
+        ce_budget = capital * (a_total_w * b2_frac if is_hybrid else float(tw_map.get("A_PureChan_S6", 1.0)))
+        lines.extend([
+            "",
+            f"## {sec_num}. 周×日双级别事件持仓 & 买点证伪精确止损位（预算约 `¥{ce_budget:,.0f}`，截至 {ce.get('latest_date', as_of)}）",
+            "",
+        ])
+        ce_pos = ce.get("positions") or []
+        if ce_pos:
+            lines.extend([
+                "| 买点 | 行业指数 | 实盘对应 ETF | 席位权重 | 成本 / 现价 | 精确结构止损价 | 持仓天数 / 次日动作 |",
+                "|---|---|---|---:|---:|---:|---|",
+            ])
+            for p in ce_pos:
+                lines.append(
+                    f"| `{p.get('entry_tag', 'B1')}` | `{p['code']}` {p.get('name', '')} | `{p.get('etf_code', '')}` {p.get('etf_name', '')} | "
+                    f"**{float(p.get('weight', 0.0)):.1%}** | {p.get('entry_price')} / {p.get('close')} | "
+                    f"**{p.get('stop_price')}** | 持 {p.get('hold_days', 0)} 日 · `{p.get('next_action', 'HOLD')}` |"
+                )
+        else:
+            lines.append("- 当前事件槽位空仓，闲置资金自动停泊 `511260.SH` 10 年国债 ETF。")
+        for np_item in ce.get("new_entries") or []:
+            lines.append(
+                f"- 🆕 次日开盘新触发买点 `[{np_item.get('entry_tag')}]`：`{np_item.get('etf_code')}` {np_item.get('etf_name')} "
+                f"(目标席位 `{float(np_item.get('target_weight', 0.0)):.1%}`，结构止损价 **`{np_item.get('stop_price')}`**)"
+            )
 
     lines.append("")
     return "\n".join(lines)

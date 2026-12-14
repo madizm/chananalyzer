@@ -27,6 +27,66 @@ import numpy as np
 
 from Debug.chan_risk_control import paired_block_bootstrap_risk_test
 from Debug.chan_t0_intraday import IntradayBar
+from Debug.etf_rotation import DailyBar, compute_sma
+
+
+def compute_causal_atr(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, win: int = 20) -> np.ndarray:
+    """Strictly causal rolling Average True Range (uses bars `<= i` only)."""
+    n = len(closes)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    tr = np.zeros(n, dtype=np.float64)
+    tr[0] = highs[0] - lows[0]
+    for i in range(1, n):
+        tr[i] = max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+    atr = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        lo = max(0, i - win + 1)
+        atr[i] = float(np.mean(tr[lo : i + 1]))
+    return atr
+
+
+def build_weekly_daily_dual_bars(
+    daily_bars: Sequence[DailyBar],
+    sigs: Dict[str, Dict[str, float]],
+    *,
+    start_date: str = "",
+    low_lookback: int = 10,
+) -> List[DualBar]:
+    """Assemble strictly causal `K_WEEK × K_DAY` `DualBar` series with structural bottom low & ATR20."""
+    if not daily_bars:
+        return []
+    hi = np.array([b.high for b in daily_bars], dtype=np.float64)
+    lo = np.array([b.low for b in daily_bars], dtype=np.float64)
+    cl = np.array([b.close for b in daily_bars], dtype=np.float64)
+    ma60 = compute_sma(cl, 60)
+    atr20 = compute_causal_atr(hi, lo, cl, 20)
+
+    out: List[DualBar] = []
+    for i, b in enumerate(daily_bars):
+        if start_date and b.date < start_date:
+            continue
+        s = sigs.get(b.date) or {}
+        s_low = float(np.min(lo[max(0, i - low_lookback + 1) : i + 1]))
+        out.append(
+            DualBar(
+                ts=b.date,
+                date=b.date,
+                open=float(b.open),
+                high=float(b.high),
+                low=float(b.low),
+                close=float(b.close),
+                big_bi_dir=float(s.get("wk_bi_dir", 0.0)),
+                big_above_ma=bool(math.isfinite(ma60[i]) and b.close > ma60[i]),
+                big_bot_div=float(s.get("wk_bot_div_deg", 0.0)),
+                big_top_div=float(s.get("wk_top_div_deg", 0.0)),
+                sub_bot_div=float(s.get("day_bot_div_deg", 0.0)),
+                sub_top_div=float(s.get("day_top_div_deg", 0.0)),
+                struct_low=s_low,
+                atr20=float(atr20[i]),
+            )
+        )
+    return out
 
 
 @dataclass(frozen=True)
@@ -668,6 +728,101 @@ def run_dual_level_portfolio_rotation(
     h1_sh = float((np.mean(day_rets[:mid]) / max(np.std(day_rets[:mid], ddof=1), 1e-12)) * math.sqrt(252.0)) if mid >= 5 else 0.0
     h2_sh = float((np.mean(day_rets[mid:]) / max(np.std(day_rets[mid:], ddof=1), 1e-12)) * math.sqrt(252.0)) if len(day_rets) - mid >= 5 else 0.0
 
+    # Snapshot live positions + next-open signals as of final bar `all_ts[-1]` close (strictly causal)
+    t_last = all_ts[-1]
+    last_idx = len(all_ts) - 1
+    latest_positions: List[Dict[str, Any]] = []
+    next_kept_cnt = 0
+    next_kept_w = 0.0
+    for c, w in sorted(holdings.items(), key=lambda kv: kv[1], reverse=True):
+        if w <= 1e-5:
+            continue
+        bc = bmap[c].get(t_last)
+        em = entry_meta.get(c, {})
+        h_days = (last_idx - int(em.get("bar_idx", last_idx))) / float(max(1, bars_per_day))
+        e_low = float(em.get("struct_low", bc.low if bc else 0.0))
+        e_px = float(em.get("price", bc.close if bc else 0.0))
+        e_atr = float(em.get("atr", 0.0))
+        stop_px = round(e_low * (1.0 - float(cfg.stop_buffer)), 4) if e_low > 0 else 0.0
+        next_act = "HOLD"
+        if bc is not None:
+            falsified, sr = check_buy_point_falsified(
+                bc,
+                entry_tag=str(em.get("tag", "B1")),
+                entry_price=e_px,
+                entry_struct_low=e_low,
+                entry_atr=e_atr,
+                hold_days=h_days,
+                cfg=cfg,
+            )
+            if falsified:
+                next_act = sr
+            else:
+                ew = check_dual_exit_target_weight(bc, 1.0 if w > 0.6 * slot_w else 0.5, cfg)
+                if ew is not None and ew <= 1e-6:
+                    next_act = "EXIT_TOP_DIV"
+                elif ew is not None:
+                    next_act = "TRIM_50_SUB_TOP"
+                    next_kept_cnt += 1
+                    next_kept_w += slot_w * ew
+                else:
+                    next_kept_cnt += 1
+                    next_kept_w += w
+        else:
+            next_kept_cnt += 1
+            next_kept_w += w
+
+        latest_positions.append(
+            {
+                "code": c,
+                "weight": round(float(w), 4),
+                "entry_tag": str(em.get("tag", "B1")),
+                "entry_date": str(entry_date.get(c, "")),
+                "entry_price": round(e_px, 4),
+                "stop_price": stop_px,
+                "close": round(float(bc.close), 4) if bc else 0.0,
+                "hold_days": int(round(h_days)),
+                "sub_top_div": round(float(bc.sub_top_div), 3) if bc else 0.0,
+                "big_top_div": round(float(bc.big_top_div), 3) if bc else 0.0,
+                "stage": "50%" if w <= 0.6 * slot_w else "100%",
+                "next_action": next_act,
+            }
+        )
+
+    latest_new_entries: List[Dict[str, Any]] = []
+    free_last = max(0, max_positions - next_kept_cnt)
+    if free_last > 0:
+        cands_last = []
+        for c, bm in bmap.items():
+            if c in holdings:
+                continue
+            bc = bm.get(t_last)
+            if bc is None:
+                continue
+            hit, tag = check_dual_entry(bc, cfg)
+            if hit:
+                sc = bc.sub_bot_div + 0.5 * bc.big_bot_div + (0.15 if tag == "B2" else 0.0)
+                cands_last.append((sc, c, tag, bc))
+        cands_last.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        picked_last = cands_last[:free_last]
+        if picked_last:
+            avail_w_last = max(0.0, 1.0 - next_kept_w)
+            each_w_last = min(slot_w, avail_w_last / float(len(picked_last)))
+            if each_w_last >= 0.02:
+                for _sc, c, tag, bc in picked_last:
+                    sl = bc.struct_low if bc.struct_low > 0 else bc.low
+                    latest_new_entries.append(
+                        {
+                            "code": c,
+                            "entry_tag": tag,
+                            "target_weight": round(float(each_w_last), 4),
+                            "close": round(float(bc.close), 4),
+                            "stop_price": round(float(sl * (1.0 - float(cfg.stop_buffer))), 4),
+                            "sub_bot_div": round(float(bc.sub_bot_div), 3),
+                            "big_bot_div": round(float(bc.big_bot_div), 3),
+                        }
+                    )
+
     return {
         "dates": u_days,
         "daily_nav": day_nav,
@@ -688,4 +843,8 @@ def run_dual_level_portfolio_rotation(
         "diff_mdd_vs_static": round(mdd - st_mdd, 5),
         "diff_sh_vs_static": round(sh - st_sh, 3),
         "p_sh_gt_static": bt.get("prob_beat_sharpe"),
+        "latest_date": t_last[:10],
+        "latest_positions": latest_positions,
+        "latest_new_entries": latest_new_entries,
+        "latest_idle_weight": round(max(0.0, 1.0 - sum(holdings.values())), 4),
     }

@@ -795,8 +795,9 @@ function renderAwLookthrough(rows, equity) {
     return;
   }
   awLtBodyEl.innerHTML = rows.map(r => {
-    const isLeft = String(r.category || '').includes('左侧');
-    const isRight = r.sleeve === 'A_Sector_5T' || ((r.sleeve === 'A_Dual_5T' || r.sleeve === 'A_Adapt_5T') && !isLeft && !String(r.category || '').includes('空仓'));
+    const cat = String(r.category || '');
+    const isLeft = cat.includes('左侧') || cat.includes('B2共振') || cat.includes('纯缠论事件');
+    const isRight = r.sleeve === 'A_Sector_5T' || ((r.sleeve === 'A_Dual_5T' || r.sleeve === 'A_Adapt_5T' || r.sleeve === 'A_Hybrid_v3') && !isLeft && !cat.includes('空仓') && !cat.includes('停泊'));
     const pillCls = isLeft ? 'warn' : (isRight ? 'ok' : 'muted');
     const catPill = `<span class="pill ${pillCls}">${esc(r.category)}</span>`;
     return `
@@ -838,22 +839,46 @@ function renderAwBreadth(cb, plan) {
 
   if (awLeftSectorsEl) {
     const leftList = (plan && plan.dual_left_holdings) ? plan.dual_left_holdings : [];
+    const ce = (plan && plan.chan_event) ? plan.chan_event : null;
     const tw = (plan && plan.target_weights) ? plan.target_weights : {};
-    const aW = Number(tw.A_Adapt_5T ?? tw.A_Dual_5T ?? 0);
+    const aW = Number(tw.A_Hybrid_v3 ?? tw.A_Adapt_5T ?? tw.A_Dual_5T ?? tw.A_PureChan_S6 ?? 0);
     const note = aW <= 1e-4 ? '（当前 A 股弱于 MA60 暂为 0% 观望，站上 MA60 后自动按左翼权重介入）' : '';
-    const header = `<span style="font-weight:700;color:#475569;">当前周底背离候选行业${note}：</span>`;
-    if (!leftList.length) {
-      awLeftSectorsEl.innerHTML = `${header}<span style="color:#64748b;">暂无满足周线底背离 >= 0.35 的行业（左翼预算停泊 511880.SH 银华日利）</span>`;
-    } else {
-      const items = leftList.map(h => {
-        const divTxt = Number(h.wk_bot_div_deg || 0).toFixed(3);
-        const wTxt = fmtPct(h.weight);
-        return `<a class="chart-link" href="${esc(h.chart_url || '#')}" target="_blank" style="text-decoration:none;">
-          <span class="pill warn" style="font-weight:600;">${esc(h.etf_code)} ${esc(h.etf_name)} · ${esc(h.name)} (${esc(h.code)}) | 左翼 ${wTxt} · 周底背离 ${divTxt}</span>
-        </a>`;
-      }).join('');
-      awLeftSectorsEl.innerHTML = header + items;
+    const parts = [];
+    if (plan && plan.dual_left_holdings !== undefined) {
+      const header = `<span style="font-weight:700;color:#475569;">当前周底背离候选行业${note}：</span>`;
+      if (!leftList.length) {
+        parts.push(`${header}<span style="color:#64748b;">暂无满足周线底背离 >= 0.35 的行业（左翼预算停泊 511880.SH 银华日利）</span>`);
+      } else {
+        const items = leftList.map(h => {
+          const divTxt = Number(h.wk_bot_div_deg || 0).toFixed(3);
+          const wTxt = fmtPct(h.weight);
+          return `<a class="chart-link" href="${esc(h.chart_url || '#')}" target="_blank" style="text-decoration:none;">
+            <span class="pill warn" style="font-weight:600;">${esc(h.etf_code)} ${esc(h.etf_name)} · ${esc(h.name)} (${esc(h.code)}) | 左翼 ${wTxt} · 周底背离 ${divTxt}</span>
+          </a>`;
+        }).join('');
+        parts.push(header + items);
+      }
     }
+    if (ce) {
+      const cePos = ce.positions || [];
+      const ceNew = ce.new_entries || [];
+      const ceHead = `<div style="width:100%;margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;"><span style="font-weight:700;color:#475569;">周×日事件持仓 & 精确结构止损位（${esc(ce.latest_date || '-')}）：</span>`;
+      const posHtml = cePos.length
+        ? cePos.map(p => {
+            const act = p.next_action && p.next_action !== 'HOLD' ? ` · ⚡${esc(p.next_action)}` : '';
+            return `<a class="chart-link" href="${esc(p.chart_url || '#')}" target="_blank" style="text-decoration:none;">
+              <span class="pill ok" style="font-weight:600;">[${esc(p.entry_tag)}] ${esc(p.etf_code)} ${esc(p.etf_name)} (${fmtPct(p.weight)}) | 现价 ${p.close} · 止损 ${p.stop_price} · 持${p.hold_days}日${act}</span>
+            </a>`;
+          }).join('')
+        : '<span style="color:#64748b;">当前事件槽位空仓（闲置资金自动停泊 511260.SH 10年国债）</span>';
+      const newHtml = ceNew.length
+        ? ceNew.map(p => `<a class="chart-link" href="${esc(p.chart_url || '#')}" target="_blank" style="text-decoration:none;">
+            <span class="pill warn" style="font-weight:600;">🆕次日开盘买[${esc(p.entry_tag)}] ${esc(p.etf_code)} ${esc(p.etf_name)} (${fmtPct(p.target_weight)}) · 止损 ${p.stop_price}</span>
+          </a>`).join('')
+        : '';
+      parts.push(`${ceHead}${posHtml}${newHtml}</div>`);
+    }
+    awLeftSectorsEl.innerHTML = parts.join('');
   }
 }
 
