@@ -423,8 +423,15 @@ def build_aw_paper_dashboard(
         pending_plan=pending_plan,
     )
 
+    def _reb_chart_code(r: Dict[str, Any]) -> str:
+        sl = str(r.get("sleeve") or "")
+        tok = sl.split(" ", 1)[0]
+        if tok.endswith(".SH") or tok.endswith(".SZ"):
+            return tok
+        return str(r.get("etf_code") or "")
+
     recent_rebalances = [
-        {**r, "chart_url": _day_chart_url(r.get("etf_code") or "")}
+        {**r, "chart_url": _day_chart_url(_reb_chart_code(r))}
         for r in rebalances_raw
     ]
 

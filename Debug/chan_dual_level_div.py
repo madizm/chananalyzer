@@ -629,6 +629,28 @@ def run_dual_level_portfolio_rotation(
     n_trades = 0
     n_stops = 0
     n_trails = 0
+    trade_events: List[Dict[str, Any]] = []
+    pending_reasons: Dict[str, str] = {}
+    if pending_target:
+        for c_init in pending_target:
+            pm0 = pending_meta.get(c_init, {})
+            sl0 = float(pm0.get("struct_low", 0.0)) * (1.0 - float(cfg.stop_buffer))
+            pending_reasons[c_init] = f"[{pm0.get('tag', 'B1')}] 双级别底背离买入 (止损 {sl0:.2f})"
+
+    _reason_zh = {
+        "STOP_STRUCT_LOW": "跌破结构低点·买点证伪止损",
+        "STOP_BIG_FLIP": "周线向下笔·买点证伪止损",
+        "STOP_ATR": "跌破ATR止损线",
+        "STOP_TIME": f"持仓满{int(cfg.max_hold_days)}日时间证伪离场",
+        "TRAIL_SUB_TOP_RATCHET": "日顶背离锁底追踪止盈",
+        "TRAIL_BREAKEVEN": "浮盈保本止损离场",
+        "TRAIL_STRUCT_LOW": "结构低点抬升追踪止盈",
+        "TRAIL_CHANDELIER": "吊灯ATR追踪止盈",
+        "TRAIL_MA20": "盈利后跌破MA20追踪止盈",
+        "TRAIL_PEAK_DD": "高点回撤追踪止盈",
+        "EXIT_TOP_DIV": "周线顶背离清仓止盈" if cfg.exit_mode in ("big_top", "staged_50_100") else "顶背离清仓止盈",
+        "TRIM_50_SUB_TOP": "日线顶背离锁利减半仓",
+    }
 
     for i in range(1, len(all_ts)):
         t_prev, t_cur = all_ts[i - 1], all_ts[i]
@@ -662,17 +684,42 @@ def run_dual_level_portfolio_rotation(
                 if abs(tw - cw) >= 0.02:
                     turnover += abs(tw - cw)
                     n_trades += 1
+                    bc_now = bmap[c].get(t_cur)
+                    exec_px = float(bc_now.open) if bc_now else 0.0
+                    side_str = "buy" if tw > cw else "sell"
+                    reason_str = pending_reasons.get(c, "双级别信号调仓")
+                    ep_ref = float((entry_meta.get(c) or {}).get("price", 0.0))
+                    realized_ret: Optional[float] = None
+                    if side_str == "sell" and ep_ref > 1e-12 and exec_px > 0:
+                        realized_ret = (exec_px / ep_ref) - 1.0
+                        reason_str = f"{reason_str} (开盘成交 {exec_px:.2f} / 成本 {ep_ref:.2f} / 盈亏 {realized_ret:+.1%})"
+                    elif side_str == "buy" and exec_px > 0:
+                        reason_str = f"{reason_str} (开盘成交 {exec_px:.2f})"
+                    trade_events.append(
+                        {
+                            "signal_date": t_prev[:10],
+                            "exec_date": d_cur,
+                            "code": c,
+                            "side": side_str,
+                            "prev_weight": round(float(cw), 4),
+                            "target_weight": round(float(tw), 4),
+                            "delta_weight": round(float(tw - cw), 4),
+                            "exec_price": round(exec_px, 4),
+                            "entry_price": round(ep_ref, 4) if side_str == "sell" else round(exec_px, 4),
+                            "realized_return": round(float(realized_ret), 5) if realized_ret is not None else None,
+                            "reason": reason_str,
+                        }
+                    )
                     if cw <= 1e-6 and tw > 0.0:
                         entry_date[c] = d_cur
-                        bc_now = bmap[c].get(t_cur)
                         pm = pending_meta.get(c, {})
                         entry_meta[c] = {
                             "tag": pm.get("tag", "B1"),
-                            "price": bc_now.open if bc_now else 0.0,
-                            "struct_low": pm.get("struct_low", bc_now.open if bc_now else 0.0),
+                            "price": exec_px,
+                            "struct_low": pm.get("struct_low", exec_px),
                             "atr": pm.get("atr", 0.0),
                             "bar_idx": i,
-                            "peak_close": bc_now.open if bc_now else 0.0,
+                            "peak_close": exec_px,
                             "trail_floor": 0.0,
                             "sub_top_seen": False,
                         }
@@ -687,6 +734,7 @@ def run_dual_level_portfolio_rotation(
             holdings = eff_tgt
             pending_target = None
             pending_meta = {}
+            pending_reasons = {}
 
         # 3. Open(i) -> Close(i)
         tot_w = sum(holdings.values())
@@ -713,6 +761,7 @@ def run_dual_level_portfolio_rotation(
         # 4. Decide at bar `i` close
         if i < len(all_ts) - 1:
             next_tgt: Dict[str, float] = {}
+            next_reasons: Dict[str, str] = {}
             changed = False
             for c, w in holdings.items():
                 bc = bmap[c].get(t_cur)
@@ -721,7 +770,7 @@ def run_dual_level_portfolio_rotation(
                     continue
                 em = entry_meta.get(c, {})
                 h_days = (i - int(em.get("bar_idx", i))) / float(max(1, bars_per_day))
-                falsified, _sr = check_buy_point_falsified(
+                falsified, sr_code = check_buy_point_falsified(
                     bc,
                     entry_tag=str(em.get("tag", "B1")),
                     entry_price=float(em.get("price", bc.close)),
@@ -733,20 +782,26 @@ def run_dual_level_portfolio_rotation(
                 if falsified:
                     changed = True
                     n_stops += 1
+                    next_reasons[c] = _reason_zh.get(sr_code, sr_code)
                     continue
-                trailed, _tr = update_and_check_trailing_take_profit(bc, em, cfg)
+                trailed, tr_code = update_and_check_trailing_take_profit(bc, em, cfg)
                 if trailed:
                     changed = True
                     n_trails += 1
+                    tf_px = float(em.get("trail_floor", 0.0))
+                    base_r = _reason_zh.get(tr_code, tr_code)
+                    next_reasons[c] = f"{base_r} (触发锁底线 {tf_px:.2f})" if tf_px > 0 else base_r
                     continue
                 ew = check_dual_exit_target_weight(bc, 1.0 if w > 0.6 * slot_w else 0.5, cfg)
                 if ew is None:
                     next_tgt[c] = w
                 elif ew <= 1e-6:
                     changed = True
+                    next_reasons[c] = _reason_zh["EXIT_TOP_DIV"]
                 else:
                     next_tgt[c] = slot_w * ew
                     changed = True
+                    next_reasons[c] = _reason_zh["TRIM_50_SUB_TOP"]
 
             free_slots = max(0, max_positions - len(next_tgt))
             new_meta: Dict[str, Dict[str, Any]] = {}
@@ -770,16 +825,21 @@ def run_dual_level_portfolio_rotation(
                     if each_w >= 0.02:
                         for _sc, c, tag, bc in picked:
                             next_tgt[c] = each_w
+                            sl_val = bc.struct_low if bc.struct_low > 0 else bc.low
                             new_meta[c] = {
                                 "tag": tag,
-                                "struct_low": bc.struct_low if bc.struct_low > 0 else bc.low,
+                                "struct_low": sl_val,
                                 "atr": bc.atr20,
                             }
+                            stop_px = sl_val * (1.0 - float(cfg.stop_buffer))
+                            tag_desc = "周+日大底共振买入" if tag == "B2" else "周向上笔+日底背离买入"
+                            next_reasons[c] = f"[{tag}] {tag_desc} (结构止损 {stop_px:.2f})"
                             changed = True
 
             if changed:
                 pending_target = next_tgt
                 pending_meta = new_meta
+                pending_reasons = next_reasons
 
     day_nav_map: Dict[str, float] = {}
     for d, v in zip(date_list, nav_list):
@@ -947,4 +1007,5 @@ def run_dual_level_portfolio_rotation(
         "latest_positions": latest_positions,
         "latest_new_entries": latest_new_entries,
         "latest_idle_weight": round(max(0.0, 1.0 - sum(holdings.values())), 4),
+        "trade_events": trade_events,
     }

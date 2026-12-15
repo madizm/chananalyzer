@@ -244,6 +244,21 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
             ],
             "new_entries": [],
             "idle_weight": 0.6667,
+            "trade_events": [
+                {
+                    "signal_date": dates[-11],
+                    "exec_date": dates[-10],
+                    "code": "399967.SZ",
+                    "name": "中证军工",
+                    "etf_code": "512660.SH",
+                    "etf_name": "军工ETF",
+                    "side": "buy",
+                    "prev_weight": 0.0,
+                    "target_weight": 0.3333,
+                    "delta_weight": 0.3333,
+                    "reason": "[B2] 周+日大底共振买入 (结构止损 1.02)",
+                }
+            ],
         },
     }
 
@@ -344,6 +359,10 @@ def test_aw_chan_grand_synthesis_top_div_trim_and_dual_lookthrough(tmp_path: Pat
     assert "512660.SH" in b2r_codes and "511260.SH" in b2r_codes
     assert any("追踪止损 1.15" in r["underlying_name"] for r in dash_b2r["lookthrough_etfs"])
     assert sum(r["weight"] for r in dash_b2r["lookthrough_etfs"]) == pytest.approx(1.0, abs=0.01)
+    assert len(dash_b2r["recent_rebalances"]) == 1
+    assert dash_b2r["recent_rebalances"][0]["etf_code"] == "512660.SH"
+    assert "大底共振买入" in dash_b2r["recent_rebalances"][0]["reason"]
+    assert "code=399967.SZ" in dash_b2r["recent_rebalances"][0]["chart_url"]
 
     from scripts.run_daily_allweather_sync import build_daily_order_sheet_markdown
 

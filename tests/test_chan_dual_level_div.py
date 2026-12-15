@@ -163,3 +163,7 @@ def test_trailing_take_profit_breakeven_and_struct_ratchet():
     res_st = run_dual_level_portfolio_rotation({"A": bars}, cfg_st, max_positions=1, bars_per_day=1)
     assert res_st["n_trails"] == 1
     assert res_st["daily_nav"][-1] == pytest.approx(1.04, abs=1e-4)
+    assert len(res_st["trade_events"]) == 2
+    assert res_st["trade_events"][0]["side"] == "buy"
+    assert res_st["trade_events"][1]["side"] == "sell"
+    assert "日顶背离锁底追踪止盈" in res_st["trade_events"][1]["reason"]

@@ -500,7 +500,7 @@ def _enrich_chan_event_snapshot(
     res: Dict[str, Any],
     names_map: Dict[str, str],
 ) -> Dict[str, Any]:
-    """Attach tradable ETF metadata to `run_dual_level_portfolio_rotation` live positions & signals."""
+    """Attach tradable ETF metadata to `run_dual_level_portfolio_rotation` live positions, signals, and trade ledger."""
     pos_out: List[Dict[str, Any]] = []
     for p in res.get("latest_positions") or []:
         c = str(p["code"])
@@ -511,12 +511,87 @@ def _enrich_chan_event_snapshot(
         c = str(p["code"])
         etf_c, etf_n = SECTOR_INDEX_TO_ETF.get(c, (c, names_map.get(c, c)))
         new_out.append({**p, "name": names_map.get(c, c), "etf_code": etf_c, "etf_name": etf_n})
+    ev_out: List[Dict[str, Any]] = []
+    for ev in res.get("trade_events") or []:
+        c = str(ev["code"])
+        etf_c, etf_n = SECTOR_INDEX_TO_ETF.get(c, (c, names_map.get(c, c)))
+        ev_out.append({**ev, "name": names_map.get(c, c), "etf_code": etf_c, "etf_name": etf_n})
     return {
         "latest_date": res.get("latest_date", ""),
         "positions": pos_out,
         "new_entries": new_out,
         "idle_weight": float(res.get("latest_idle_weight", 0.0)),
+        "trade_events": ev_out,
     }
+
+
+def _sync_pure_chan_trade_events(
+    conn: sqlite3.Connection,
+    *,
+    account_id: str,
+    pure_sleeve: str,
+    trade_events: Sequence[Dict[str, Any]],
+    init_cap: float,
+    one_way_cost: float,
+    now_iso: str,
+) -> int:
+    """Idempotently persist underlying ETF buy/sell/stop/take-profit events for pure-Chan event accounts."""
+    if not trade_events:
+        return 0
+    # Remove single dummy macro entry row so the ledger shows genuine underlying ETF trades
+    conn.execute(
+        "DELETE FROM aw_paper_rebalances WHERE account_id = ? AND sleeve = ? AND reason = '初始建仓'",
+        (account_id, pure_sleeve),
+    )
+    eq_rows = conn.execute(
+        "SELECT date, equity FROM aw_paper_daily_nav WHERE account_id = ?",
+        (account_id,),
+    ).fetchall()
+    eq_map = {str(r[0]): float(r[1]) for r in eq_rows}
+    inserted = 0
+    for ev in trade_events:
+        exec_d = str(ev.get("exec_date") or "")
+        sig_d = str(ev.get("signal_date") or exec_d)
+        code = str(ev.get("code") or "")
+        name = str(ev.get("name") or code)
+        etf_c = str(ev.get("etf_code") or code)
+        etf_n = str(ev.get("etf_name") or name)
+        side = str(ev.get("side") or "buy")
+        pw = float(ev.get("prev_weight") or 0.0)
+        tw = float(ev.get("target_weight") or 0.0)
+        dw = float(ev.get("delta_weight") or (tw - pw))
+        eq_ref = eq_map.get(exec_d, init_cap)
+        notional = abs(dw) * eq_ref
+        fee = 2.0 * notional * one_way_cost  # includes swap leg with idle 10Y Treasury
+        sleeve_lbl = f"{code} {name}"
+        before = conn.total_changes
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO aw_paper_rebalances (
+                account_id, signal_date, exec_date, sleeve, etf_code, etf_name,
+                side, prev_weight, target_weight, delta_weight, notional, fee, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account_id,
+                sig_d,
+                exec_d,
+                sleeve_lbl,
+                etf_c,
+                etf_n,
+                side,
+                round(pw, 4),
+                round(tw, 4),
+                round(dw, 4),
+                round(notional, 2),
+                round(fee, 2),
+                str(ev.get("reason") or "双级别缠论信号"),
+                now_iso,
+            ),
+        )
+        if conn.total_changes > before:
+            inserted += 1
+    return inserted
 
 
 def build_all_sleeve_context(
@@ -829,7 +904,8 @@ def _build_plan_payload(
     if chan_breadth_snapshot is not None:
         payload["chan_breadth"] = chan_breadth_snapshot
     if chan_event_snapshot is not None:
-        payload["chan_event"] = chan_event_snapshot
+        # Keep pending_plan compact (full trade_events live in `aw_paper_rebalances` table)
+        payload["chan_event"] = {k: v for k, v in chan_event_snapshot.items() if k != "trade_events"}
     if dual_b2_weight is not None:
         payload["dual_b2_weight"] = round(float(dual_b2_weight), 4)
     return payload
@@ -916,11 +992,28 @@ def step_aw_paper_account(
         step_dates = [d for d in common_dates if d > last_processed]
 
     if not step_dates:
+        synced = 0
+        if mode_str == "pure_chan_dual_div" and chan_event_details:
+            pure_sl = req_sleeves[0] if req_sleeves else "A_PureChan_S6"
+            evs = (chan_event_details.get(pure_sl) or {}).get("trade_events") or []
+            if evs:
+                with sqlite3.connect(db_path) as conn:
+                    ensure_aw_paper_tables(conn)
+                    synced = _sync_pure_chan_trade_events(
+                        conn,
+                        account_id=account_id,
+                        pure_sleeve=pure_sl,
+                        trade_events=evs,
+                        init_cap=float(acc["initial_capital"]),
+                        one_way_cost=float(cfg.get("one_way_cost", 0.00045)),
+                        now_iso=_now_iso(),
+                    )
+                    conn.commit()
         return {
             "account_id": account_id,
             "days_processed": 0,
             "last_processed_date": last_processed,
-            "rebalances_executed": 0,
+            "rebalances_executed": synced,
         }
 
     vol_w = int(cfg.get("vol_window") or 60)
@@ -1152,6 +1245,20 @@ def step_aw_paper_account(
                 chan_event_snapshot=ce_snapshot,
                 dual_b2_weight=eff_b2_w,
             )
+
+        if mode_str == "pure_chan_dual_div" and chan_event_details:
+            pure_sl = req_sleeves[0] if req_sleeves else "A_PureChan_S6"
+            evs = (chan_event_details.get(pure_sl) or {}).get("trade_events") or []
+            if evs:
+                rebalances_executed += _sync_pure_chan_trade_events(
+                    conn,
+                    account_id=account_id,
+                    pure_sleeve=pure_sl,
+                    trade_events=evs,
+                    init_cap=init_cap,
+                    one_way_cost=one_way_cost,
+                    now_iso=now,
+                )
 
         conn.execute(
             """

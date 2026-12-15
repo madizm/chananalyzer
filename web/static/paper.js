@@ -932,7 +932,7 @@ function renderAwRebalances(rows) {
         <td>${esc(r.signal_date)}</td>
         <td>${sidePill}</td>
         <td>${esc(r.sleeve)}</td>
-        <td><span class="etf-tag">${esc(r.etf_code)} ${esc(r.etf_name)}</span></td>
+        <td><a class="chart-link" href="${esc(r.chart_url || '#')}" target="_blank"><span class="etf-tag">${esc(r.etf_code)} ${esc(r.etf_name)}</span></a></td>
         <td>${fmtPct(r.prev_weight)} → <strong>${fmtPct(r.target_weight)}</strong> (${fmtPct(r.delta_weight, true)})</td>
         <td>¥${fmtNum(r.notional, 0)}</td>
         <td>¥${fmtNum(r.fee, 1)}</td>
