@@ -135,6 +135,7 @@ def compute_causal_intraday_chan_signals(
 
         down_bis = [bi for bi in kl_list.bi_list if bi.is_down()]
         up_bis = [bi for bi in kl_list.bi_list if bi.is_up()]
+        down_bi_start_idx = float(down_bis[-1].get_begin_klu().idx) if down_bis else -1.0
         bot_div = 0.0
         if len(down_bis) >= 2 and (idx - int(down_bis[-1].get_end_klu().idx)) <= recent_bsp_bars:
             bot_div = _bi_divergence_degree(down_bis[-1], down_bis[-2], is_top=False)
@@ -184,6 +185,7 @@ def compute_causal_intraday_chan_signals(
             "intra_bot_div_deg": round(float(bot_div), 4),
             "intra_top_div_deg": round(float(top_div), 4),
             "intra_bi_dir": bi_dir,
+            "intra_down_bi_start_idx": down_bi_start_idx,
             "intra_buy12": buy12,
             "intra_buy3": buy3,
             "intra_sell12": sell12,
