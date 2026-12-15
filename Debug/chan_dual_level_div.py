@@ -93,6 +93,8 @@ def build_weekly_daily_dual_bars(
                 prev_low=float(lo[i - 1]) if i > 0 else 0.0,
                 sub_bi_dir=float(s.get("day_bi_dir", 0.0)),
                 sub_down_bi_id=int(round(float(s.get("day_down_bi_start_idx", -1.0)))),
+                big_below_zd=bool(float(s.get("wk_below_zd", 0.0)) >= 0.5),
+                big_above_zg=bool(float(s.get("wk_above_zg", 0.0)) >= 0.5),
             )
         )
     return out
@@ -121,6 +123,8 @@ class DualBar:
     prev_low: float = 0.0  # Previous bar low (for higher-low confirmation)
     sub_bi_dir: float = 0.0  # Causal sub-level latest bi direction (+1 up, -1 down)
     sub_down_bi_id: int = -1  # Causal sub-level latest down-bi begin_klu.idx (stable while same down-bi extends)
+    big_below_zd: bool = False  # True if close < Weekly ZhongShu Low (ZD_W)
+    big_above_zg: bool = False  # True if close > Weekly ZhongShu High (ZG_W)
 
 
 @dataclass(frozen=True)
@@ -131,11 +135,16 @@ class DualDivConfig:
     stop_cooldown_days: int = 0  # Cooldown trading days after buy-point falsification stop before same symbol can re-enter
     reentry_mode: str = "none"  # "none" | "new_bi" | "div_reset" | "bi_flip_reset"
     max_stop_dist_pct: float = 0.0  # If > 0, reject entries where (close - struct_low)/close > max_stop_dist_pct
+    b1_block_big_top_thr: float = 0.0  # If > 0, reject B1 entries when big_top_div >= threshold
+    b1_require_not_below_zd: bool = False  # If True, reject B1 entries below big ZhongShu low (ZD_W)
+    b1_sub_bot_thr: float = 0.0  # If > 0, stricter sub_bot_div threshold specifically for B1
     exit_mode: str = "sub_top"  # "sub_top" | "big_top" | "staged_50_100" | "both_top"
     stop_mode: str = "none"  # "none" | "struct_low" | "struct_low_or_big_flip" | "atr" | "time" | "struct_low_and_time"
     stop_buffer: float = 0.0  # e.g. 0.0 (exact break of entry structural low) or 0.03 (3% anti-whipsaw buffer)
+    b2_stop_buffer: Optional[float] = None  # Optional separate tighter stop buffer for B2 entries inside B1_and_B2
     atr_stop_mult: float = 2.0  # for stop_mode="atr"
     max_hold_days: int = 60  # for stop_mode="time" / "struct_low_and_time"
+    time_stop_max_gain: Optional[float] = None  # If set (e.g. 0.05), STOP_TIME only fires when unrealized gain <= threshold
     trail_mode: str = "none"  # "none" | "breakeven" | "struct_ratchet" | "chandelier" | "ma20" | "peak_dd" | "sub_top_ratchet"
     trail_activate_gain: float = 0.08  # MFE gain required before trailing/breakeven activates
     trail_buffer: float = 0.0  # buffer for struct_ratchet / sub_top_ratchet
@@ -235,7 +244,10 @@ def check_dual_entry(bar: DualBar, cfg: DualDivConfig) -> Tuple[bool, str]:
     else:
         raise ValueError(f"Unsupported big_trend_def: {cfg.big_trend_def}")
 
-    b1_hit = big_up and sub_bot_ok
+    b1_sub_ok = bar.sub_bot_div >= (float(cfg.b1_sub_bot_thr) if float(cfg.b1_sub_bot_thr) > 0.0 else float(cfg.sub_bot_thr))
+    b1_top_ok = not (float(cfg.b1_block_big_top_thr) > 0.0 and bar.big_top_div >= float(cfg.b1_block_big_top_thr))
+    b1_zd_ok = not (bool(cfg.b1_require_not_below_zd) and bool(bar.big_below_zd))
+    b1_hit = big_up and b1_sub_ok and b1_top_ok and b1_zd_ok
     b2_hit = (bar.big_bot_div >= cfg.big_bot_thr) and sub_bot_ok
 
     if cfg.entry_mode == "B1_only":
@@ -290,7 +302,17 @@ def check_buy_point_falsified(
         return False, ""
 
     low_ref = entry_struct_low if entry_struct_low > 0 else entry_price
-    low_break = (low_ref > 0) and (bar.close < low_ref * (1.0 - float(cfg.stop_buffer)))
+    eff_buf = float(cfg.b2_stop_buffer) if (entry_tag == "B2" and cfg.b2_stop_buffer is not None) else float(cfg.stop_buffer)
+    low_break = (low_ref > 0) and (bar.close < low_ref * (1.0 - eff_buf))
+
+    def _time_falsified() -> bool:
+        if hold_days < float(cfg.max_hold_days):
+            return False
+        if cfg.time_stop_max_gain is not None and entry_price > 1e-12:
+            unr = (bar.close / entry_price) - 1.0
+            if unr > float(cfg.time_stop_max_gain):
+                return False
+        return True
 
     if sm == "struct_low":
         return (True, "STOP_STRUCT_LOW") if low_break else (False, "")
@@ -305,13 +327,13 @@ def check_buy_point_falsified(
             return True, "STOP_ATR"
         return False, ""
     if sm == "time":
-        if hold_days >= float(cfg.max_hold_days):
+        if _time_falsified():
             return True, "STOP_TIME"
         return False, ""
     if sm == "struct_low_and_time":
         if low_break:
             return True, "STOP_STRUCT_LOW"
-        if hold_days >= float(cfg.max_hold_days):
+        if _time_falsified():
             return True, "STOP_TIME"
         return False, ""
     raise ValueError(f"Unsupported stop_mode: {sm}")

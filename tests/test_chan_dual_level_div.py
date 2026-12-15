@@ -225,3 +225,30 @@ def test_structural_reentry_new_bi_and_max_stop_dist():
     )
     res_t = run_dual_level_portfolio_rotation({"A": bars}, cfg_tight, max_positions=1, bars_per_day=1)
     assert res_t["n_trades"] == 0
+
+
+def test_b1_structural_filters_and_profit_aware_time_stop():
+    from Debug.chan_dual_level_div import check_buy_point_falsified
+
+    # B1 blocked when big_top_div >= 0.30 or when below Weekly ZhongShu low (big_below_zd=True)
+    b_top = DualBar("2026-01-05", "2026-01-05", 10, 10, 10, 10, 1.0, True, 0.0, 0.35, 0.45, 0.0, big_below_zd=False)
+    b_zd = DualBar("2026-01-05", "2026-01-05", 10, 10, 10, 10, 1.0, False, 0.0, 0.0, 0.45, 0.0, big_below_zd=True)
+    b_ok = DualBar("2026-01-05", "2026-01-05", 10, 10, 10, 10, 1.0, True, 0.0, 0.10, 0.45, 0.0, big_below_zd=False)
+    cfg = DualDivConfig(
+        entry_mode="B1_and_B2",
+        b1_block_big_top_thr=0.30,
+        b1_require_not_below_zd=True,
+        stop_mode="struct_low_and_time",
+        stop_buffer=0.03,
+        max_hold_days=60,
+        time_stop_max_gain=0.05,
+    )
+    assert check_dual_entry(b_top, cfg) == (False, "")
+    assert check_dual_entry(b_zd, cfg) == (False, "")
+    assert check_dual_entry(b_ok, cfg) == (True, "B1")
+
+    # Profit-aware time stop: +8% winner at 60d is NOT stopped; +2% stagnant trade IS stopped
+    b_win = DualBar("2026-04-01", "2026-04-01", 10.8, 10.8, 10.8, 10.8, 1.0, True, 0.0, 0.0, 0.0, 0.0)
+    b_flat = DualBar("2026-04-01", "2026-04-01", 10.2, 10.2, 10.2, 10.2, 1.0, True, 0.0, 0.0, 0.0, 0.0)
+    assert check_buy_point_falsified(b_win, entry_tag="B1", entry_price=10.0, entry_struct_low=9.5, entry_atr=0.2, hold_days=60, cfg=cfg) == (False, "")
+    assert check_buy_point_falsified(b_flat, entry_tag="B1", entry_price=10.0, entry_struct_low=9.5, entry_atr=0.2, hold_days=60, cfg=cfg) == (True, "STOP_TIME")

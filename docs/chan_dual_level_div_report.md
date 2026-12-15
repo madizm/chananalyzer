@@ -290,7 +290,32 @@
 
 ---
 
-## 8. 总结与 `/paper` 实盘模拟盘落地
+## 8. Section G：`aw_pure_chan_dual_div`（`B12_Staged_S6`）四维买卖点优化正交消融（`G1`）
+
+- **实验脚本**：[run_chan_b12_optimization_ablation.py](file:///D:/workspace-python/chananalyzer/scripts/run_chan_b12_optimization_ablation.py)，原始输出 `G1_b12_optimization_ablation_9y.csv`。
+
+| 优化轴与变体（`B12` Top3 + 10Y国债） | 9年年化 | 9年MDD | **9年Sharpe** | Calmar | 交易(止损) | H1 / H2 夏普 | 2.2年实盘年化(夏普) | `P(>原版)` |
+|---|---:|---:|---:|---:|---|---:|---:|---|
+| `B0_Live_B12_Staged_S6`（现役原版） | `+12.38%` | `-25.70%` | `+0.700` | `0.482` | `401 (164)` | `+0.81 / +0.58` | `+27.54% (+1.34)` | `LIVE_BASE` |
+| **✅ `A2a_B1_BlockWkTop30`（`B1` 屏蔽周顶背离 `>=0.30`）** | **`+13.12%`** | **`-25.70%`** | **`+0.735`** | **`0.510`** | **`384 (166)`** | **`+0.88 / +0.58`** | **`+27.65% (+1.35)`** | **`70% (MDD 55%)`** |
+| `A2d_B1_StrictSubBot50`（提高 `B1` 日背离至 0.50） | `+12.18%` | `-33.93%` | `+0.712` | `0.359` | `400 (158)` | `+0.84 / +0.58` | `+24.95% (+1.26)` | `51%` |
+| `A1a_ReEntry_DivReset`（套用 `B2` 脉冲重置） | `+9.35%` | `-28.19%` | `+0.571` | `0.332` | `409 (157)` | `+0.59 / +0.55` | `+21.73% (+1.11)` | `15%` ❌ |
+| `A2b_B1_NotBelowZD`（屏蔽 `ZD_W` 下方 `B1`） | `+4.93%` | `-36.95%` | `+0.350` | `0.134` | `404 (164)` | `+0.45 / +0.24` | `+26.01% (+1.28)` | `1%` ❌ |
+| `A3a_TimeStop_OnlyLoss`（60D 仅砍亏损单） | `+6.43%` | `-23.85%` | `+0.457` | `0.270` | `228 (77)` | `+0.50 / +0.41` | `+12.18% (+0.72)` | `12%` ❌ |
+| `A4a_ExWkTop_Ratchet0_Low3`（改用日顶锁底） | `+10.07%` | `-25.48%` | `+0.558` | `0.395` | `303 (86)` | `+0.41 / +0.70` | `+17.51% (+0.84)` | `24%` ❌ |
+| `C1~C8`（多轴叠加组合） | `-3.29% ~ +2.57%` | `-34% ~ -43%` | `-0.12 ~ +0.24` | `< 0.08` | — | — | — | `0% ~ 4%` ❌ |
+
+- **深层结构启示**：
+  1. **唯一真实有效优化是 `A2a_B1_BlockWkTop30`**（`B1` 顺势低吸禁止买已出现周线顶背离 `>= 0.30` 的见顶末期板块）：9 年年化从 `+12.38%` 提至 **`+13.12%`（`+0.74%/yr`）**、夏普 **`+0.700 → +0.735`**、卡玛 **`0.482 → 0.510`**，且 2.2 年实盘同步升至 **`+27.65% / 夏普 +1.35`**（`P = 70%`）；
+  2. **其余三轴（`div_reset` / `NotBelowZD` / `60D仅砍亏单` / `sub_top_ratchet`）在 `B12` 上全部证伪**：
+     - `60D` 无条件换出是高仓位（81%）Top-3 席位的“换血引擎”，放过温吞盈利单会让交易数腰斩、收益减半；
+     - 屏蔽 `ZD_W` 下方 `B1` 会误杀熊市反转第一根周向上笔最肥的主升浪；
+     - `B1` 处于周线上升趋势且已有 `-3%` 宽缓冲，强行加 `div_reset` 反而错过强势板块二次洗盘上车；
+  3. **两个纯缠论账号各司其职、结构高度互补**：`aw_pure_chan_dual_div`（`B1+B2` 活跃高仓位波段，近 2 年牛市 **`+27.65%/yr`**），`aw_pure_chan_b2_ratchet`（纯 `B2` 大底狙击，9 年最大回撤仅 **`-14.50%` / 夏普 `+1.085`**）。
+
+---
+
+## 9. 总结与 `/paper` 实盘模拟盘落地
 
 1. **已完成 `/paper` 实盘模拟盘升级**（[allweather_paper_trading.py](file:///D:/workspace-python/chananalyzer/Debug/allweather_paper_trading.py)、[allweather_paper_payload.py](file:///D:/workspace-python/chananalyzer/web/allweather_paper_payload.py)、[paper.js](file:///D:/workspace-python/chananalyzer/web/static/paper.js)、[run_daily_allweather_sync.py](file:///D:/workspace-python/chananalyzer/scripts/run_daily_allweather_sync.py)）：
    - **跨资产全天候主推（已同步接入 `div_reset` 防接飞刀）**：`aw_global_chan_b7`（`B7+ v3`，9 年 `+10.79% / MDD -7.74% / Sh +1.953`, `P(MDD<原v3)=79%`）与 `aw_domestic_chan_a6`（`A6+ v3`，9 年 `+10.82% / MDD -6.68% / Sh +1.777`, `P(MDD<原v3)=84%`）；
