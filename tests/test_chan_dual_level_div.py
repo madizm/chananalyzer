@@ -252,3 +252,42 @@ def test_b1_structural_filters_and_profit_aware_time_stop():
     b_flat = DualBar("2026-04-01", "2026-04-01", 10.2, 10.2, 10.2, 10.2, 1.0, True, 0.0, 0.0, 0.0, 0.0)
     assert check_buy_point_falsified(b_win, entry_tag="B1", entry_price=10.0, entry_struct_low=9.5, entry_atr=0.2, hold_days=60, cfg=cfg) == (False, "")
     assert check_buy_point_falsified(b_flat, entry_tag="B1", entry_price=10.0, entry_struct_low=9.5, entry_atr=0.2, hold_days=60, cfg=cfg) == (True, "STOP_TIME")
+
+
+def test_flat_eod_hhmm_eliminates_overnight_exposure():
+    # Pure T+0 intraday mode: enter at 10:05 open @ 10.0, signal at 14:55 forces EOD flat exit at 15:00 open @ 10.5,
+    # completely avoiding the overnight crash to 8.0 at Day 2 09:35! Also blocks late-day 14:55 entries.
+    bars = [
+        DualBar("2026-01-05 10:00", "2026-01-05", 10.0, 10.1, 9.9, 10.0, 1.0, True, 0.0, 0.0, 0.50, 0.0, struct_low=9.5),
+        DualBar("2026-01-05 10:05", "2026-01-05", 10.0, 10.3, 10.0, 10.2, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.5),
+        DualBar("2026-01-05 14:55", "2026-01-05", 10.2, 10.5, 10.2, 10.5, 1.0, True, 0.0, 0.0, 0.50, 0.0, struct_low=9.5),  # triggers EOD flat!
+        DualBar("2026-01-05 15:00", "2026-01-05", 10.5, 10.5, 10.5, 10.5, 1.0, True, 0.0, 0.0, 0.50, 0.0, struct_low=9.5),  # exits@10.5; new entry blocked!
+        DualBar("2026-01-06 09:35", "2026-01-06", 8.0, 8.1, 7.9, 8.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=7.9),       # overnight gap crash!
+        DualBar("2026-01-06 09:40", "2026-01-06", 8.0, 8.0, 8.0, 8.0, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=7.9),
+    ]
+    cfg_eod = DualDivConfig(
+        entry_mode="B1_only",
+        big_trend_def="bi_up",
+        exit_mode="big_top",
+        stop_mode="none",
+        one_way_cost=0.0,
+        enforce_t1=False,
+        flat_eod_hhmm="14:55",
+    )
+    res_eod = run_dual_level_portfolio_rotation({"A": bars}, cfg_eod, max_positions=1, bars_per_day=48)
+    assert res_eod["n_trades"] == 2  # buy 10:05, EOD flat 15:00; NO overnight position!
+    assert res_eod["daily_nav"][-1] == pytest.approx(1.05, abs=1e-4)
+    assert any("日内14:55强平" in ev["reason"] for ev in res_eod["trade_events"] if ev["side"] == "sell")
+
+    # Without EOD flat, holds through the overnight gap crash to 8.0 (-20%)
+    cfg_hold = DualDivConfig(
+        entry_mode="B1_only",
+        big_trend_def="bi_up",
+        exit_mode="big_top",
+        stop_mode="none",
+        one_way_cost=0.0,
+        enforce_t1=False,
+        flat_eod_hhmm="",
+    )
+    res_hold = run_dual_level_portfolio_rotation({"A": bars}, cfg_hold, max_positions=1, bars_per_day=48)
+    assert res_hold["daily_nav"][-1] == pytest.approx(0.80, abs=1e-4)

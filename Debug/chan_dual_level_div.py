@@ -157,6 +157,7 @@ class DualDivConfig:
     both_big_top_thr: float = 0.30
     one_way_cost: float = 0.00045
     enforce_t1: bool = True  # A-share T+1 lock (if bought on date D, cannot sell until date > D)
+    flat_eod_hhmm: str = ""  # Optional intraday flat cutoff (e.g. "14:55"): exit all at cutoff close -> next bar open, zero overnight gap!
 
 
 def aggregate_30m_to_60m_bars(bars_30m: Sequence[IntradayBar]) -> List[IntradayBar]:
@@ -833,7 +834,13 @@ def run_dual_level_portfolio_rotation(
             next_tgt: Dict[str, float] = {}
             next_reasons: Dict[str, str] = {}
             changed = False
+            hhmm_cur = t_cur[11:16] if len(t_cur) >= 16 else ""
+            force_eod_flat = bool(cfg.flat_eod_hhmm and hhmm_cur >= cfg.flat_eod_hhmm)
             for c, w in holdings.items():
+                if force_eod_flat:
+                    changed = True
+                    next_reasons[c] = f"日内{cfg.flat_eod_hhmm}强平(零隔夜跳空)"
+                    continue
                 bc = bmap[c].get(t_cur)
                 if bc is None:
                     next_tgt[c] = w
@@ -892,7 +899,7 @@ def run_dual_level_portfolio_rotation(
                     elif cfg.reentry_mode == "bi_flip_reset" and rbc.sub_bi_dir > 0.0:
                         need_reset[rc] = False
 
-            free_slots = max(0, max_positions - len(next_tgt))
+            free_slots = 0 if force_eod_flat else max(0, max_positions - len(next_tgt))
             new_meta: Dict[str, Dict[str, Any]] = {}
             if free_slots > 0:
                 cands = []

@@ -109,7 +109,15 @@ def compute_causal_intraday_chan_signals(
     """
     if not bars:
         return {}
-    kl_enum = KL_TYPE.K_60M if kl_type == "60M" else KL_TYPE.K_30M
+    kl_map = {
+        "60M": KL_TYPE.K_60M,
+        "30M": KL_TYPE.K_30M,
+        "15M": KL_TYPE.K_15M,
+        "5M": KL_TYPE.K_5M,
+    }
+    if kl_type not in kl_map:
+        raise ValueError(f"Unsupported intraday kl_type: {kl_type}")
+    kl_enum = kl_map[kl_type]
     conf = CChanConfig(
         {
             "bi_strict": True,
