@@ -167,3 +167,61 @@ def test_trailing_take_profit_breakeven_and_struct_ratchet():
     assert res_st["trade_events"][0]["side"] == "buy"
     assert res_st["trade_events"][1]["side"] == "sell"
     assert "日顶背离锁底追踪止盈" in res_st["trade_events"][1]["reason"]
+
+
+def test_stop_cooldown_and_right_side_entry_confirmation():
+    # Persistent B2 signal during a falling knife: without cooldown, stops Day 2->3 and re-enters Day 3->4 immediately!
+    bars = [
+        DualBar("2026-01-05", "2026-01-05", 10.0, 10.2, 9.8, 10.1, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.8, ma5=9.9, prev_close=9.9, prev_high=10.0, prev_low=9.7),
+        DualBar("2026-01-06", "2026-01-06", 10.0, 10.1, 9.6, 9.7, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.6, ma5=9.9, prev_close=10.1, prev_high=10.2, prev_low=9.8),  # breaks 9.8 -> stop!
+        DualBar("2026-01-07", "2026-01-07", 9.6, 9.7, 9.4, 9.5, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.4, ma5=9.8, prev_close=9.7, prev_high=10.1, prev_low=9.6),  # exits@9.6, still B2!
+        DualBar("2026-01-08", "2026-01-08", 9.4, 9.5, 9.2, 9.3, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.2, ma5=9.6, prev_close=9.5, prev_high=9.7, prev_low=9.4),
+        DualBar("2026-01-09", "2026-01-09", 9.2, 9.3, 9.0, 9.1, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.0, ma5=9.4, prev_close=9.3, prev_high=9.5, prev_low=9.2),
+    ]
+    cfg_no_cd = DualDivConfig(
+        entry_mode="B2_only", exit_mode="big_top", stop_mode="struct_low", stop_buffer=0.0,
+        stop_cooldown_days=0, one_way_cost=0.0,
+    )
+    res0 = run_dual_level_portfolio_rotation({"A": bars}, cfg_no_cd, max_positions=1, bars_per_day=1)
+    assert res0["n_trades"] >= 3  # buy -> stop -> immediate re-buy!
+
+    cfg_cd = DualDivConfig(
+        entry_mode="B2_only", exit_mode="big_top", stop_mode="struct_low", stop_buffer=0.0,
+        stop_cooldown_days=5, one_way_cost=0.0,
+    )
+    res_cd = run_dual_level_portfolio_rotation({"A": bars}, cfg_cd, max_positions=1, bars_per_day=1)
+    assert res_cd["n_trades"] == 2  # buy -> stop, NO falling-knife re-buy!
+
+    cfg_confirm = DualDivConfig(
+        entry_mode="B2_only", exit_mode="big_top", stop_mode="struct_low", stop_buffer=0.0,
+        entry_confirm="break_prev_high", one_way_cost=0.0,
+    )
+    res_cf = run_dual_level_portfolio_rotation({"A": bars}, cfg_confirm, max_positions=1, bars_per_day=1)
+    assert res_cf["n_trades"] == 2  # Day 0 broke prev_high(10.0), Day 2..4 red bars all blocked!
+
+
+def test_structural_reentry_new_bi_and_max_stop_dist():
+    # Same extending down-bi (sub_down_bi_id=10) stops on Day 1->2, stays blocked on Day 2 (id still 10),
+    # then a genuinely NEW daily down-bi (sub_down_bi_id=20) on Day 3 re-enters cleanly on Day 4!
+    bars = [
+        DualBar("2026-01-05", "2026-01-05", 10.0, 10.1, 9.8, 10.0, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.8, sub_bi_dir=-1.0, sub_down_bi_id=10),
+        DualBar("2026-01-06", "2026-01-06", 10.0, 10.0, 9.6, 9.7, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.6, sub_bi_dir=-1.0, sub_down_bi_id=10),  # breaks 9.8 -> stop!
+        DualBar("2026-01-07", "2026-01-07", 9.6, 9.7, 9.4, 9.5, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.4, sub_bi_dir=-1.0, sub_down_bi_id=10),  # same bi=10 -> blocked!
+        DualBar("2026-01-08", "2026-01-08", 9.5, 9.6, 9.3, 9.4, -1.0, False, 0.80, 0.0, 0.60, 0.0, struct_low=9.3, sub_bi_dir=-1.0, sub_down_bi_id=20),  # NEW bi=20 -> allowed!
+        DualBar("2026-01-09", "2026-01-09", 9.4, 9.9, 9.4, 9.8, -1.0, False, 0.80, 0.0, 0.0, 0.0, struct_low=9.3, sub_bi_dir=1.0, sub_down_bi_id=20),
+    ]
+    cfg_nb = DualDivConfig(
+        entry_mode="B2_only", exit_mode="big_top", stop_mode="struct_low", stop_buffer=0.0,
+        reentry_mode="new_bi", one_way_cost=0.0,
+    )
+    res_nb = run_dual_level_portfolio_rotation({"A": bars}, cfg_nb, max_positions=1, bars_per_day=1)
+    assert res_nb["n_trades"] == 3  # buy(Day1), stop(Day2), re-buy on new bi(Day4)!
+    assert res_nb["trade_events"][-1]["exec_date"] == "2026-01-09"
+
+    # max_stop_dist_pct=0.01 blocks entry when stop distance is (10.0 - 9.8)/10.0 = 2.0% > 1.0%
+    cfg_tight = DualDivConfig(
+        entry_mode="B2_only", exit_mode="big_top", stop_mode="struct_low", stop_buffer=0.0,
+        max_stop_dist_pct=0.01, one_way_cost=0.0,
+    )
+    res_t = run_dual_level_portfolio_rotation({"A": bars}, cfg_tight, max_positions=1, bars_per_day=1)
+    assert res_t["n_trades"] == 0

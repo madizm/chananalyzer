@@ -302,6 +302,7 @@ def compute_causal_weekly_and_dayseg_signals(bars: Sequence[DailyBar]) -> Dict[s
         up_dbis = [bi for bi in day_kl.bi_list if bi.is_up()]
         day_bot_div_deg = 0.0
         day_last_low = float(down_dbis[-1]._low()) if down_dbis else math.nan
+        day_down_bi_start_idx = float(down_dbis[-1].get_begin_klu().idx) if down_dbis else -1.0
         if len(down_dbis) >= 2 and (idx - int(down_dbis[-1].get_end_klu().idx)) <= 5:
             day_bot_div_deg = _bi_divergence_degree(down_dbis[-1], down_dbis[-2], is_top=False)
         day_top_div_deg = 0.0
@@ -340,6 +341,7 @@ def compute_causal_weekly_and_dayseg_signals(bars: Sequence[DailyBar]) -> Dict[s
             "day_buy3": day_buy3,
             "day_sell_any": day_sell_any,
             "day_last_low": day_last_low,
+            "day_down_bi_start_idx": day_down_bi_start_idx,
             "day_bot_div_deg": day_bot_div_deg,
             "day_top_div_deg": day_top_div_deg,
             "double_zs_bot_div": double_zs_bot_div,

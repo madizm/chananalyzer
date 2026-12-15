@@ -59,6 +59,7 @@ def build_weekly_daily_dual_bars(
     hi = np.array([b.high for b in daily_bars], dtype=np.float64)
     lo = np.array([b.low for b in daily_bars], dtype=np.float64)
     cl = np.array([b.close for b in daily_bars], dtype=np.float64)
+    ma5 = compute_sma(cl, 5)
     ma20 = compute_sma(cl, 20)
     ma60 = compute_sma(cl, 60)
     atr20 = compute_causal_atr(hi, lo, cl, 20)
@@ -86,6 +87,12 @@ def build_weekly_daily_dual_bars(
                 struct_low=s_low,
                 atr20=float(atr20[i]),
                 ma20=float(ma20[i]) if math.isfinite(ma20[i]) else 0.0,
+                ma5=float(ma5[i]) if math.isfinite(ma5[i]) else 0.0,
+                prev_close=float(cl[i - 1]) if i > 0 else 0.0,
+                prev_high=float(hi[i - 1]) if i > 0 else 0.0,
+                prev_low=float(lo[i - 1]) if i > 0 else 0.0,
+                sub_bi_dir=float(s.get("day_bi_dir", 0.0)),
+                sub_down_bi_id=int(round(float(s.get("day_down_bi_start_idx", -1.0)))),
             )
         )
     return out
@@ -108,12 +115,22 @@ class DualBar:
     struct_low: float = 0.0  # Causal recent structural bottom low (e.g. lowest low of recent 10 bars) for buy-point falsification
     atr20: float = 0.0  # Causal 20-bar ATR for volatility-stop comparison
     ma20: float = 0.0  # Causal 20-bar SMA for trend-trailing profit protection
+    ma5: float = 0.0  # Causal 5-bar SMA for right-side bottom-fractal confirmation
+    prev_close: float = 0.0  # Previous bar close (strictly causal)
+    prev_high: float = 0.0  # Previous bar high (for Chan bottom-fractal pause confirmation)
+    prev_low: float = 0.0  # Previous bar low (for higher-low confirmation)
+    sub_bi_dir: float = 0.0  # Causal sub-level latest bi direction (+1 up, -1 down)
+    sub_down_bi_id: int = -1  # Causal sub-level latest down-bi begin_klu.idx (stable while same down-bi extends)
 
 
 @dataclass(frozen=True)
 class DualDivConfig:
     entry_mode: str = "B1_and_B2"  # "B1_only" | "B2_only" | "B1_and_B2"
     big_trend_def: str = "bi_up"  # "bi_up" | "ma60" | "bi_or_ma60"
+    entry_confirm: str = "none"  # "none" | "bull_close" | "above_ma5" | "break_prev_high" | "higher_low_bull"
+    stop_cooldown_days: int = 0  # Cooldown trading days after buy-point falsification stop before same symbol can re-enter
+    reentry_mode: str = "none"  # "none" | "new_bi" | "div_reset" | "bi_flip_reset"
+    max_stop_dist_pct: float = 0.0  # If > 0, reject entries where (close - struct_low)/close > max_stop_dist_pct
     exit_mode: str = "sub_top"  # "sub_top" | "big_top" | "staged_50_100" | "both_top"
     stop_mode: str = "none"  # "none" | "struct_low" | "struct_low_or_big_flip" | "atr" | "time" | "struct_low_and_time"
     stop_buffer: float = 0.0  # e.g. 0.0 (exact break of entry structural low) or 0.03 (3% anti-whipsaw buffer)
@@ -176,10 +193,38 @@ def aggregate_30m_to_60m_bars(bars_30m: Sequence[IntradayBar]) -> List[IntradayB
 
 
 def check_dual_entry(bar: DualBar, cfg: DualDivConfig) -> Tuple[bool, str]:
-    """Evaluate strictly causal Entry 1 (`B1`) and Entry 2 (`B2`) on bar close."""
+    """Evaluate strictly causal Entry 1 (`B1`) and Entry 2 (`B2`) on bar close (+ optional right-side confirm)."""
     sub_bot_ok = bar.sub_bot_div >= cfg.sub_bot_thr
     if not sub_bot_ok:
         return False, ""
+
+    if float(cfg.max_stop_dist_pct) > 0.0 and bar.close > 1e-12:
+        sl_ref = bar.struct_low if bar.struct_low > 0 else bar.low
+        stop_px = sl_ref * (1.0 - float(cfg.stop_buffer))
+        stop_dist = (bar.close - stop_px) / bar.close
+        if stop_dist > float(cfg.max_stop_dist_pct):
+            return False, ""
+
+    ec = cfg.entry_confirm
+    if ec != "none":
+        if ec == "bull_close":
+            if not (bar.close > bar.open and (bar.prev_close <= 0.0 or bar.close > bar.prev_close)):
+                return False, ""
+        elif ec == "above_ma5":
+            if not (bar.ma5 > 0.0 and bar.close > bar.ma5):
+                return False, ""
+        elif ec == "break_prev_high":
+            if not (bar.prev_high > 0.0 and bar.close > bar.prev_high):
+                return False, ""
+        elif ec == "higher_low_bull":
+            if not (
+                bar.close > bar.open
+                and (bar.prev_low <= 0.0 or bar.low > bar.prev_low)
+                and (bar.prev_close <= 0.0 or bar.close > bar.prev_close)
+            ):
+                return False, ""
+        else:
+            raise ValueError(f"Unsupported entry_confirm: {ec}")
 
     if cfg.big_trend_def == "bi_up":
         big_up = bar.big_bi_dir > 0.0
@@ -599,6 +644,9 @@ def run_dual_level_portfolio_rotation(
     holdings: Dict[str, float] = {}  # code -> target/current weight
     entry_date: Dict[str, str] = {}
     entry_meta: Dict[str, Dict[str, Any]] = {}  # code -> {tag, price, struct_low, atr, bar_idx}
+    cooldown_until: Dict[str, int] = {}  # code -> earliest bar index allowed to re-enter after falsification stop
+    stopped_bi_id: Dict[str, int] = {}  # code -> sub_down_bi_id at time of falsification stop (for reentry_mode="new_bi")
+    need_reset: Dict[str, bool] = {}  # code -> True after stop until div_reset or bi_flip_reset clears it
     pending_target: Optional[Dict[str, float]] = None
     pending_meta: Dict[str, Dict[str, Any]] = {}
 
@@ -782,6 +830,12 @@ def run_dual_level_portfolio_rotation(
                 if falsified:
                     changed = True
                     n_stops += 1
+                    if int(cfg.stop_cooldown_days) > 0:
+                        cooldown_until[c] = i + int(cfg.stop_cooldown_days) * max(1, bars_per_day)
+                    if cfg.reentry_mode == "new_bi":
+                        stopped_bi_id[c] = int(bc.sub_down_bi_id)
+                    elif cfg.reentry_mode in ("div_reset", "bi_flip_reset"):
+                        need_reset[c] = True
                     next_reasons[c] = _reason_zh.get(sr_code, sr_code)
                     continue
                 trailed, tr_code = update_and_check_trailing_take_profit(bc, em, cfg)
@@ -803,6 +857,19 @@ def run_dual_level_portfolio_rotation(
                     changed = True
                     next_reasons[c] = _reason_zh["TRIM_50_SUB_TOP"]
 
+            # Update structural reset flags for symbols stopped earlier
+            if cfg.reentry_mode in ("div_reset", "bi_flip_reset") and need_reset:
+                for rc in list(need_reset.keys()):
+                    if not need_reset.get(rc):
+                        continue
+                    rbc = bmap[rc].get(t_cur)
+                    if rbc is None:
+                        continue
+                    if cfg.reentry_mode == "div_reset" and rbc.sub_bot_div < 0.20:
+                        need_reset[rc] = False
+                    elif cfg.reentry_mode == "bi_flip_reset" and rbc.sub_bi_dir > 0.0:
+                        need_reset[rc] = False
+
             free_slots = max(0, max_positions - len(next_tgt))
             new_meta: Dict[str, Dict[str, Any]] = {}
             if free_slots > 0:
@@ -810,8 +877,15 @@ def run_dual_level_portfolio_rotation(
                 for c, bm in bmap.items():
                     if c in next_tgt or c in holdings:
                         continue
+                    if i < cooldown_until.get(c, -1):
+                        continue
                     bc = bm.get(t_cur)
                     if bc is None:
+                        continue
+                    if cfg.reentry_mode == "new_bi" and c in stopped_bi_id:
+                        if int(bc.sub_down_bi_id) <= int(stopped_bi_id[c]):
+                            continue
+                    if cfg.reentry_mode in ("div_reset", "bi_flip_reset") and need_reset.get(c, False):
                         continue
                     hit, tag = check_dual_entry(bc, cfg)
                     if hit:
@@ -955,8 +1029,15 @@ def run_dual_level_portfolio_rotation(
         for c, bm in bmap.items():
             if c in holdings:
                 continue
+            if last_idx < cooldown_until.get(c, -1):
+                continue
             bc = bm.get(t_last)
             if bc is None:
+                continue
+            if cfg.reentry_mode == "new_bi" and c in stopped_bi_id:
+                if int(bc.sub_down_bi_id) <= int(stopped_bi_id[c]):
+                    continue
+            if cfg.reentry_mode in ("div_reset", "bi_flip_reset") and need_reset.get(c, False):
                 continue
             hit, tag = check_dual_entry(bc, cfg)
             if hit:
