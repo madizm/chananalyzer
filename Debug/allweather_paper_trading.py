@@ -77,6 +77,7 @@ SLEEVE_ETF_META: Dict[str, Tuple[str, str]] = {
     "A_Adapt_5T": ("A股自适应双擎", "右侧MultiMom + 26行业周底背离宽度自适应左翼 (穿透底层ETF)"),
     "A_Hybrid_v3": ("A股缠论三擎v3", "75%宽度自适应双擎 + 25%周×日大底共振B2止损 (穿透底层ETF)"),
     "A_PureChan_S6": ("纯缠论周×日事件", "100%纯缠论Top3 B1+B2底背离+买点证伪止损+分批顶背离+闲置国债"),
+    "A_PureChan_B2R": ("纯缠论B2日顶锁底", "100%纯缠论Top3 B2大底共振+0%结构止损+日顶锁底追踪+周顶清仓+闲置国债"),
     "US_SP500": ("513500.SH", "标普500ETF"),
     "Gold": ("518880.SH", "黄金ETF"),
     "Bond_10Y": ("511260.SH", "10年国债ETF"),
@@ -215,6 +216,25 @@ DEFAULT_AW_PAPER_ACCOUNTS: Tuple[Dict[str, Any], ...] = (
             "breadth_top_trim": 0.40,
             "breadth_zs_below_thr": 0.50,
             "breadth_zs_trim": 0.35,
+        },
+    },
+    {
+        "id": "aw_pure_chan_b2_ratchet",
+        "name": "纯缠论B2大底共振·日顶锁底 (9年+13.7%/夏普+0.89)",
+        "description": (
+            "9年纯100%缠论独立夏普冠军（零MultiMom/零ML/零百分比参数：年化+13.74%/MDD-30.48%/夏普+0.893/卡玛0.451/H1+0.96/H2+0.83/权益均仓56%/P(>静态国债)=97.4%）："
+            "仅做26行业Top3周+日双底背离共振(B2)，跌破入场结构低点0%即刻止损，一旦出现日线顶背离即把止损线向上锁死至max(成本,10日结构低点)并随新高追踪，周线顶背离清仓，闲置停泊10年国债。"
+        ),
+        "initial_capital": 1_000_000.0,
+        "config": {
+            "mode": "pure_chan_dual_div",
+            "sleeves": ["A_PureChan_B2R"],
+            "safe_haven_sleeve": "Bond_10Y",
+            "vol_window": 60,
+            "trend_ma_days": 60,
+            "rebalance_freq_days": 1,
+            "min_rebalance_drift": 0.02,
+            "one_way_cost": 0.00045,
         },
     },
     {
@@ -661,17 +681,36 @@ def build_all_sleeve_context(
                 one_way_cost=0.00045,
                 enforce_t1=True,
             )
+            cfg_b2_ratchet = DualDivConfig(
+                entry_mode="B2_only",
+                big_trend_def="bi_up",
+                exit_mode="big_top",
+                stop_mode="struct_low",
+                stop_buffer=0.0,
+                trail_mode="sub_top_ratchet",
+                trail_buffer=0.0,
+                one_way_cost=0.00045,
+                enforce_t1=True,
+            )
             res_b2_s1 = run_dual_level_portfolio_rotation(
                 sec_dual, cfg_b2_s1, max_positions=3, start_ts=cd[0], safe_close_by_ts=bond_map, bars_per_day=1
             )
             res_b12_s6 = run_dual_level_portfolio_rotation(
                 sec_dual, cfg_b12_s6, max_positions=3, start_ts=cd[0], safe_close_by_ts=bond_map, bars_per_day=1
             )
+            res_b2_ratchet = run_dual_level_portfolio_rotation(
+                sec_dual, cfg_b2_ratchet, max_positions=3, start_ts=cd[0], safe_close_by_ts=bond_map, bars_per_day=1
+            )
             if "dates" in res_b12_s6:
                 out["A_PureChan_S6"] = {
                     d: float(res_b12_s6["daily_nav"][i]) for i, d in enumerate(res_b12_s6["dates"])
                 }
                 chan_event_details["A_PureChan_S6"] = _enrich_chan_event_snapshot(res_b12_s6, names_map)
+            if "dates" in res_b2_ratchet:
+                out["A_PureChan_B2R"] = {
+                    d: float(res_b2_ratchet["daily_nav"][i]) for i, d in enumerate(res_b2_ratchet["dates"])
+                }
+                chan_event_details["A_PureChan_B2R"] = _enrich_chan_event_snapshot(res_b2_ratchet, names_map)
             if "dates" in res_b2_s1:
                 b2_map = {d: float(res_b2_s1["daily_nav"][i]) for i, d in enumerate(res_b2_s1["dates"])}
                 cd_h = sorted(set(cd) & set(b2_map.keys()))
@@ -824,7 +863,7 @@ def step_aw_paper_account(
     mode_str = str(cfg.get("mode") or "")
     need_chan = (
         (mode_str in ("chan_trend_risk_parity", "chan_breadth_trend_rp", "pure_chan_dual_div"))
-        or any(s in req_sleeves for s in ("A_Dual_5T", "A_Adapt_5T", "A_Hybrid_v3", "A_PureChan_S6"))
+        or any(s in req_sleeves for s in ("A_Dual_5T", "A_Adapt_5T", "A_Hybrid_v3", "A_PureChan_S6", "A_PureChan_B2R"))
     )
     ref_keys = sorted(set(req_sleeves) | {"A_Sector_5T", "CN_CSI300", "Cash_MMF"})
     nav_maps = preloaded_nav_maps
@@ -1074,6 +1113,8 @@ def step_aw_paper_account(
                 eff_left_w = float(cfg.get("dual_left_weight", 0.25))
             elif "A_PureChan_S6" in req_sleeves:
                 ce_snapshot = (chan_event_details or {}).get("A_PureChan_S6")
+            elif "A_PureChan_B2R" in req_sleeves:
+                ce_snapshot = (chan_event_details or {}).get("A_PureChan_B2R")
 
             if mode_str in ("chan_breadth_trend_rp", "pure_chan_dual_div") and b_day is not None:
                 top_thr = float(cfg.get("breadth_top_thr", 0.20))

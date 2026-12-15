@@ -59,6 +59,7 @@ def build_weekly_daily_dual_bars(
     hi = np.array([b.high for b in daily_bars], dtype=np.float64)
     lo = np.array([b.low for b in daily_bars], dtype=np.float64)
     cl = np.array([b.close for b in daily_bars], dtype=np.float64)
+    ma20 = compute_sma(cl, 20)
     ma60 = compute_sma(cl, 60)
     atr20 = compute_causal_atr(hi, lo, cl, 20)
 
@@ -84,6 +85,7 @@ def build_weekly_daily_dual_bars(
                 sub_top_div=float(s.get("day_top_div_deg", 0.0)),
                 struct_low=s_low,
                 atr20=float(atr20[i]),
+                ma20=float(ma20[i]) if math.isfinite(ma20[i]) else 0.0,
             )
         )
     return out
@@ -105,6 +107,7 @@ class DualBar:
     sub_top_div: float  # [0, 1]
     struct_low: float = 0.0  # Causal recent structural bottom low (e.g. lowest low of recent 10 bars) for buy-point falsification
     atr20: float = 0.0  # Causal 20-bar ATR for volatility-stop comparison
+    ma20: float = 0.0  # Causal 20-bar SMA for trend-trailing profit protection
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,11 @@ class DualDivConfig:
     stop_buffer: float = 0.0  # e.g. 0.0 (exact break of entry structural low) or 0.03 (3% anti-whipsaw buffer)
     atr_stop_mult: float = 2.0  # for stop_mode="atr"
     max_hold_days: int = 60  # for stop_mode="time" / "struct_low_and_time"
+    trail_mode: str = "none"  # "none" | "breakeven" | "struct_ratchet" | "chandelier" | "ma20" | "peak_dd" | "sub_top_ratchet"
+    trail_activate_gain: float = 0.08  # MFE gain required before trailing/breakeven activates
+    trail_buffer: float = 0.0  # buffer for struct_ratchet / sub_top_ratchet
+    trail_atr_mult: float = 2.5  # ATR multiple below peak_close for chandelier
+    trail_dd_pct: float = 0.10  # drawdown from peak_close for peak_dd
     sub_bot_thr: float = 0.35
     big_bot_thr: float = 0.30
     sub_top_thr: float = 0.35
@@ -262,6 +270,81 @@ def check_buy_point_falsified(
             return True, "STOP_TIME"
         return False, ""
     raise ValueError(f"Unsupported stop_mode: {sm}")
+
+
+def update_and_check_trailing_take_profit(
+    bar: DualBar,
+    em: Dict[str, Any],
+    cfg: DualDivConfig,
+) -> Tuple[bool, str]:
+    """Strictly causal trailing take-profit / profit-protection stop evaluated at bar close.
+
+    Mutates `em["peak_close"]`, `em["trail_floor"]`, and `em["sub_top_seen"]` using only data `<= bar` close.
+    """
+    tm = cfg.trail_mode
+    e_px = float(em.get("price", bar.close))
+    prev_peak = float(em.get("peak_close", e_px))
+    peak = max(prev_peak, float(bar.close))
+    em["peak_close"] = peak
+
+    if tm == "none" or e_px <= 1e-12:
+        return False, ""
+
+    mfe = (peak / e_px) - 1.0
+    activated = mfe >= float(cfg.trail_activate_gain)
+
+    if tm == "breakeven":
+        if activated:
+            floor = max(float(em.get("trail_floor", 0.0)), e_px)
+            em["trail_floor"] = floor
+            if bar.close < floor:
+                return True, "TRAIL_BREAKEVEN"
+        return False, ""
+
+    if tm == "struct_ratchet":
+        if activated:
+            cur_low = bar.struct_low if bar.struct_low > 0 else bar.low
+            # Ratchet floor monotonically upward using causal structural pullback lows
+            prev_floor = float(em.get("trail_floor", float(em.get("struct_low", 0.0))))
+            new_floor = max(prev_floor, cur_low * (1.0 - float(cfg.trail_buffer)))
+            em["trail_floor"] = new_floor
+            if bar.close < new_floor:
+                return True, "TRAIL_STRUCT_LOW"
+        return False, ""
+
+    if tm == "chandelier":
+        if activated and bar.atr20 > 0:
+            prev_floor = float(em.get("trail_floor", 0.0))
+            new_floor = max(prev_floor, peak - float(cfg.trail_atr_mult) * bar.atr20)
+            em["trail_floor"] = new_floor
+            if bar.close < new_floor:
+                return True, "TRAIL_CHANDELIER"
+        return False, ""
+
+    if tm == "ma20":
+        if activated and bar.ma20 > 0 and bar.close < bar.ma20:
+            return True, "TRAIL_MA20"
+        return False, ""
+
+    if tm == "peak_dd":
+        if activated and bar.close < peak * (1.0 - float(cfg.trail_dd_pct)):
+            return True, "TRAIL_PEAK_DD"
+        return False, ""
+
+    if tm == "sub_top_ratchet":
+        if bar.sub_top_div >= float(cfg.sub_top_thr):
+            em["sub_top_seen"] = True
+            cur_low = bar.struct_low if bar.struct_low > 0 else bar.low
+            cand_floor = max(e_px, cur_low * (1.0 - float(cfg.trail_buffer)))
+            em["trail_floor"] = max(float(em.get("trail_floor", 0.0)), cand_floor)
+        elif em.get("sub_top_seen"):
+            cur_low = bar.struct_low if bar.struct_low > 0 else bar.low
+            em["trail_floor"] = max(float(em.get("trail_floor", 0.0)), cur_low * (1.0 - float(cfg.trail_buffer)))
+        if em.get("sub_top_seen") and float(em.get("trail_floor", 0.0)) > 0 and bar.close < float(em["trail_floor"]):
+            return True, "TRAIL_SUB_TOP_RATCHET"
+        return False, ""
+
+    raise ValueError(f"Unsupported trail_mode: {tm}")
 
 
 def run_dual_level_single_asset_backtest(
@@ -545,6 +628,7 @@ def run_dual_level_portfolio_rotation(
     exp_list = [0.0]
     n_trades = 0
     n_stops = 0
+    n_trails = 0
 
     for i in range(1, len(all_ts)):
         t_prev, t_cur = all_ts[i - 1], all_ts[i]
@@ -588,6 +672,9 @@ def run_dual_level_portfolio_rotation(
                             "struct_low": pm.get("struct_low", bc_now.open if bc_now else 0.0),
                             "atr": pm.get("atr", 0.0),
                             "bar_idx": i,
+                            "peak_close": bc_now.open if bc_now else 0.0,
+                            "trail_floor": 0.0,
+                            "sub_top_seen": False,
                         }
                     elif tw <= 1e-6:
                         entry_date.pop(c, None)
@@ -646,6 +733,11 @@ def run_dual_level_portfolio_rotation(
                 if falsified:
                     changed = True
                     n_stops += 1
+                    continue
+                trailed, _tr = update_and_check_trailing_take_profit(bc, em, cfg)
+                if trailed:
+                    changed = True
+                    n_trails += 1
                     continue
                 ew = check_dual_exit_target_weight(bc, 1.0 if w > 0.6 * slot_w else 0.5, cfg)
                 if ew is None:
@@ -758,16 +850,23 @@ def run_dual_level_portfolio_rotation(
             if falsified:
                 next_act = sr
             else:
-                ew = check_dual_exit_target_weight(bc, 1.0 if w > 0.6 * slot_w else 0.5, cfg)
-                if ew is not None and ew <= 1e-6:
-                    next_act = "EXIT_TOP_DIV"
-                elif ew is not None:
-                    next_act = "TRIM_50_SUB_TOP"
-                    next_kept_cnt += 1
-                    next_kept_w += slot_w * ew
+                trailed, tr_r = update_and_check_trailing_take_profit(bc, em, cfg)
+                if trailed:
+                    next_act = tr_r
                 else:
-                    next_kept_cnt += 1
-                    next_kept_w += w
+                    ew = check_dual_exit_target_weight(bc, 1.0 if w > 0.6 * slot_w else 0.5, cfg)
+                    if ew is not None and ew <= 1e-6:
+                        next_act = "EXIT_TOP_DIV"
+                    elif ew is not None:
+                        next_act = "TRIM_50_SUB_TOP"
+                        next_kept_cnt += 1
+                        next_kept_w += slot_w * ew
+                    else:
+                        next_kept_cnt += 1
+                        next_kept_w += w
+                tf = float(em.get("trail_floor", 0.0))
+                if tf > stop_px:
+                    stop_px = round(tf, 4)
         else:
             next_kept_cnt += 1
             next_kept_w += w
@@ -834,6 +933,7 @@ def run_dual_level_portfolio_rotation(
         "avg_exposure": round(avg_exp, 4),
         "n_trades": n_trades,
         "n_stops": n_stops,
+        "n_trails": n_trails,
         "h1_sharpe": round(h1_sh, 3),
         "h2_sharpe": round(h2_sh, 3),
         "static_ann": round(st_ann, 5),

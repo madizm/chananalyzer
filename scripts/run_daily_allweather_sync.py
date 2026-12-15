@@ -246,7 +246,11 @@ def build_daily_order_sheet_markdown(
 
     ce = plan.get("chan_event")
     if ce:
-        ce_budget = capital * (a_total_w * b2_frac if is_hybrid else float(tw_map.get("A_PureChan_S6", 1.0)))
+        ce_budget = capital * (
+            a_total_w * b2_frac
+            if is_hybrid
+            else float(tw_map.get("A_PureChan_B2R", tw_map.get("A_PureChan_S6", 1.0)))
+        )
         lines.extend([
             "",
             f"## {sec_num}. 周×日双级别事件持仓 & 买点证伪精确止损位（预算约 `¥{ce_budget:,.0f}`，截至 {ce.get('latest_date', as_of)}）",

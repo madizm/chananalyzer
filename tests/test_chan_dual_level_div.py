@@ -131,3 +131,35 @@ def test_portfolio_rotation_caps_new_slot_weights_without_leverage():
     pres = run_dual_level_portfolio_rotation({"A": bars_a, "B": bars_b}, cfg, max_positions=2, bars_per_day=1)
     assert pres["avg_exposure"] <= 1.0 + 1e-9
     assert pres["daily_nav"][-1] == pytest.approx(1.75, abs=1e-4)
+
+
+def test_trailing_take_profit_breakeven_and_struct_ratchet():
+    # Enter Day 1 open @ 10.0 (entry struct_low = 9.0), rallies to 11.5 (+15%, struct_low rises to 10.8),
+    # then drops to 10.5 on Day 3 -> struct_ratchet exits Day 4 open @ 10.4 (+4%) before Day 4 crash to 9.2!
+    bars = [
+        DualBar("2026-01-05", "2026-01-05", 9.8, 10.0, 9.5, 9.9, 1.0, True, 0.0, 0.0, 0.50, 0.0, struct_low=9.0, atr20=0.3, ma20=9.8),
+        DualBar("2026-01-06", "2026-01-06", 10.0, 11.6, 10.0, 11.5, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=10.0, atr20=0.3, ma20=10.2),
+        DualBar("2026-01-07", "2026-01-07", 11.5, 11.6, 10.8, 11.2, 1.0, True, 0.0, 0.0, 0.0, 0.40, struct_low=10.8, atr20=0.3, ma20=10.6),
+        DualBar("2026-01-08", "2026-01-08", 11.2, 11.2, 10.4, 10.5, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=10.4, atr20=0.3, ma20=10.7),
+        DualBar("2026-01-09", "2026-01-09", 10.4, 10.4, 9.1, 9.2, 1.0, True, 0.0, 0.0, 0.0, 0.0, struct_low=9.1, atr20=0.3, ma20=10.5),
+    ]
+    cfg_ratchet = DualDivConfig(
+        entry_mode="B1_only", big_trend_def="bi_up", exit_mode="big_top",
+        stop_mode="struct_low", stop_buffer=0.0,
+        trail_mode="struct_ratchet", trail_activate_gain=0.08, trail_buffer=0.0,
+        one_way_cost=0.0, enforce_t1=True,
+    )
+    res_r = run_dual_level_portfolio_rotation({"A": bars}, cfg_ratchet, max_positions=1, bars_per_day=1)
+    assert res_r["n_trails"] == 1
+    assert res_r["daily_nav"][-1] == pytest.approx(1.04, abs=1e-4)
+
+    # Pure Chan sub_top_ratchet locks floor to max(10.0, 10.8) = 10.8 on Day 2 sub_top=0.40 -> exits Day 4 open @ 10.4!
+    cfg_st = DualDivConfig(
+        entry_mode="B1_only", big_trend_def="bi_up", exit_mode="big_top",
+        stop_mode="struct_low", stop_buffer=0.0,
+        trail_mode="sub_top_ratchet", trail_buffer=0.0,
+        one_way_cost=0.0, enforce_t1=True,
+    )
+    res_st = run_dual_level_portfolio_rotation({"A": bars}, cfg_st, max_positions=1, bars_per_day=1)
+    assert res_st["n_trails"] == 1
+    assert res_st["daily_nav"][-1] == pytest.approx(1.04, abs=1e-4)

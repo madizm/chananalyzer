@@ -796,7 +796,7 @@ function renderAwLookthrough(rows, equity) {
   }
   awLtBodyEl.innerHTML = rows.map(r => {
     const cat = String(r.category || '');
-    const isLeft = cat.includes('左侧') || cat.includes('B2共振') || cat.includes('纯缠论事件');
+    const isLeft = cat.includes('左侧') || cat.includes('B2共振') || cat.includes('纯缠论');
     const isRight = r.sleeve === 'A_Sector_5T' || ((r.sleeve === 'A_Dual_5T' || r.sleeve === 'A_Adapt_5T' || r.sleeve === 'A_Hybrid_v3') && !isLeft && !cat.includes('空仓') && !cat.includes('停泊'));
     const pillCls = isLeft ? 'warn' : (isRight ? 'ok' : 'muted');
     const catPill = `<span class="pill ${pillCls}">${esc(r.category)}</span>`;
@@ -841,7 +841,7 @@ function renderAwBreadth(cb, plan) {
     const leftList = (plan && plan.dual_left_holdings) ? plan.dual_left_holdings : [];
     const ce = (plan && plan.chan_event) ? plan.chan_event : null;
     const tw = (plan && plan.target_weights) ? plan.target_weights : {};
-    const aW = Number(tw.A_Hybrid_v3 ?? tw.A_Adapt_5T ?? tw.A_Dual_5T ?? tw.A_PureChan_S6 ?? 0);
+    const aW = Number(tw.A_Hybrid_v3 ?? tw.A_Adapt_5T ?? tw.A_Dual_5T ?? tw.A_PureChan_S6 ?? tw.A_PureChan_B2R ?? 0);
     const note = aW <= 1e-4 ? '（当前 A 股弱于 MA60 暂为 0% 观望，站上 MA60 后自动按左翼权重介入）' : '';
     const parts = [];
     if (plan && plan.dual_left_holdings !== undefined) {

@@ -26,7 +26,8 @@ ACCOUNT_SORT_ORDER = {
     "aw_global_chan_b7": 2,
     "aw_domestic_rp_a4": 3,
     "aw_domestic_chan_a6": 4,
-    "aw_pure_chan_dual_div": 5,
+    "aw_pure_chan_b2_ratchet": 5,
+    "aw_pure_chan_dual_div": 6,
 }
 
 
@@ -109,7 +110,7 @@ def _build_lookthrough_etf_allocation(
     rows: List[Dict[str, Any]] = []
 
     # Direct non-A-sector ETFs (Gold, 10Y Bond, S&P 500, etc.)
-    _a_sleeves = ("A_Sector_5T", "A_Dual_5T", "A_Adapt_5T", "A_Hybrid_v3", "A_PureChan_S6")
+    _a_sleeves = ("A_Sector_5T", "A_Dual_5T", "A_Adapt_5T", "A_Hybrid_v3", "A_PureChan_S6", "A_PureChan_B2R")
     for sleeve, w in macro_weights.items():
         if sleeve in _a_sleeves or w <= 1e-4:
             continue
@@ -127,12 +128,15 @@ def _build_lookthrough_etf_allocation(
             }
         )
 
-    # Expand Pure-Chan Dual-Level Event-Driven sleeve (`A_PureChan_S6`)
-    pure_chan_wt = float(macro_weights.get("A_PureChan_S6", 0.0))
-    if pure_chan_wt > 1e-4:
+    # Expand Pure-Chan Dual-Level Event-Driven sleeves (`A_PureChan_S6` / `A_PureChan_B2R`)
+    for pure_sl in ("A_PureChan_B2R", "A_PureChan_S6"):
+        pure_chan_wt = float(macro_weights.get(pure_sl, 0.0))
+        if pure_chan_wt <= 1e-4:
+            continue
         ce = (pending_plan or {}).get("chan_event") or {}
         pos_list = ce.get("positions") or []
         inv_sum = 0.0
+        sl_prefix = "纯缠论B2锁底" if pure_sl == "A_PureChan_B2R" else "纯缠论事件"
         for p in pos_list:
             pw = float(p.get("weight") or 0.0)
             eff_w = pure_chan_wt * pw
@@ -145,13 +149,14 @@ def _build_lookthrough_etf_allocation(
             hd = p.get("hold_days", 0)
             act = p.get("next_action", "HOLD")
             act_txt = f" · ⚡次日{act}" if act != "HOLD" else ""
+            stop_lbl = "追踪止损" if (pure_sl == "A_PureChan_B2R" and stop_p and ep and float(stop_p) >= float(ep) - 1e-6) else "止损"
             rows.append(
                 {
-                    "category": f"纯缠论事件·{tag}持仓({p.get('stage', '100%')})",
-                    "sleeve": "A_PureChan_S6",
+                    "category": f"{sl_prefix}·{tag}持仓({p.get('stage', '100%')})",
+                    "sleeve": pure_sl,
                     "etf_code": p.get("etf_code") or p.get("code"),
                     "etf_name": p.get("etf_name") or p.get("name"),
-                    "underlying_name": f"{p.get('name')} ({p.get('code')}) | 成本 {ep} · 止损 {stop_p} · 持{hd}日{act_txt}",
+                    "underlying_name": f"{p.get('name')} ({p.get('code')}) | 成本 {ep} · {stop_lbl} {stop_p} · 持{hd}日{act_txt}",
                     "weight": round(eff_w, 4),
                     "notional": round(eff_w * equity, 2),
                     "chart_url": _day_chart_url(p.get("code") or ""),
@@ -161,11 +166,11 @@ def _build_lookthrough_etf_allocation(
         if idle_w > 0.005:
             rows.append(
                 {
-                    "category": "纯缠论闲置席位停泊",
-                    "sleeve": "A_PureChan_S6",
+                    "category": f"{sl_prefix}·闲置席位停泊",
+                    "sleeve": pure_sl,
                     "etf_code": "511260.SH",
                     "etf_name": "10年国债ETF",
-                    "underlying_name": "未触发B1/B2或止损后腾出席位自动停泊10年国债",
+                    "underlying_name": "未触发买点或止损/锁底止盈后腾出席位自动停泊10年国债",
                     "weight": round(idle_w, 4),
                     "notional": round(idle_w * equity, 2),
                     "chart_url": _day_chart_url("511260.SH"),
